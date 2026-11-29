@@ -27,10 +27,19 @@ Ok ($boxSlice -notmatch 'spuIndFormKind !== "worktime"') "plan box not worktime-
 $saveIdx = $app.IndexOf("if (kind === `"manual`" || kind === `"one_c`")")
 if ($saveIdx -lt 0) { $saveIdx = $app.IndexOf('if (kind === "manual" || kind === "one_c")') }
 Ok ($saveIdx -gt 0) "manual/one_c save branch"
-$saveSlice = $app.Substring($saveIdx, [Math]::Min(5500, $app.Length - $saveIdx))
+# Граница ветки: до formulaFieldRollback calculated/worktime (не фиксированные 5500 символов).
+$saveEnd = $app.IndexOf('const formulaFieldRollback = (kind === "calculated"', $saveIdx)
+if ($saveEnd -lt 0) {
+  $saveEnd = $app.IndexOf("const formulaFieldRollback = (kind === `"calculated`"", $saveIdx)
+}
+if ($saveEnd -lt 0) { $saveEnd = [Math]::Min($app.Length, $saveIdx + 20000) }
+Ok ($saveEnd -gt $saveIdx) "manual branch end bound"
+$saveSlice = $app.Substring($saveIdx, $saveEnd - $saveIdx)
 Ok ($saveSlice -match "spuCommitSourceVersion") "manual save uses version commit"
 Ok ($saveSlice -match "plan_calc_mode = spuIndFormPlanCalcOn") "manual save sets plan mode from checkbox"
 Ok ($saveSlice -notmatch 'it\.plan_formula_expr = \[\];\s*\r?\n\s*it\.plan_calc_mode = "manual"') "manual save does not wipe plan_* pair"
+Ok ($saveSlice -match "spuIndAskLaterVersionsAction") "manual/one_c asks later-action before plan propagate"
+Ok ($saveSlice -match "spuIndPropagatePlanFieldsToLater") "manual/one_c can propagate plan when consented"
 
 $allowIdx = $app.IndexOf("const allowPlanFormula")
 $allowSlice = $app.Substring($allowIdx, [Math]::Min(400, $app.Length - $allowIdx))

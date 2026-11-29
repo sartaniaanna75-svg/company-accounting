@@ -46743,6 +46743,274 @@ function spuIndVerifyWorktimeSourcesCommitted(it, fromIso, expectedSources) {
     return { ok: true };
 }
 
+function spuIndVersionSideFingerprint(rec, side) {
+    const v = rec || {};
+    if (side === "plan") {
+        return JSON.stringify({
+            pf: Array.isArray(v.plan_formula_expr) ? v.plan_formula_expr : [],
+            pcm: v.plan_calc_mode === "formula" ? "formula" : "manual"
+        });
+    }
+    if (side === "fact") {
+        return JSON.stringify({
+            f: Array.isArray(v.formula_expr) ? v.formula_expr : []
+        });
+    }
+    /* source */
+    return JSON.stringify({
+        s: (v.sources || []).map(function (s) {
+            return [s && s.source_type, s && s.source_metric_id, s && s.source_result, s && s.source_work_tab_id, s && s.source_submetric_id, s && s.source_sales_plan_view, s && s.source_sales_plan_field, s && s.source_timesheet_agg, s && s.source_department_id, s && s.source_indicator_id];
+        }),
+        a: v.aggregation_type || "sum",
+        c: v.calc_mode || v.aggregation_type || "sum"
+    });
+}
+
+function spuIndVersionSnapshot(it) {
+    const out = {};
+    ((it && it.source_versions) || []).forEach(function (v) {
+        if (!v) return;
+        const key = String(v.version_id || "") + "|" + String(v.effective_from || "") + "|" + String(v.effective_to || "");
+        out[key] = {
+            plan: spuIndVersionSideFingerprint(v, "plan"),
+            fact: spuIndVersionSideFingerprint(v, "fact"),
+            source: spuIndVersionSideFingerprint(v, "source")
+        };
+    });
+    return out;
+}
+
+/** Снимок сторон по version_id до мутации (для проверки сохранности истории). */
+function spuIndVersionsByIdFingerprint(it) {
+    const out = {};
+    ((it && it.source_versions) || []).forEach(function (v) {
+        if (!v) return;
+        const id = String(v.version_id || "").trim();
+        if (!id) return;
+        out[id] = {
+            effective_from: String(v.effective_from || ""),
+            plan: spuIndVersionSideFingerprint(v, "plan"),
+            fact: spuIndVersionSideFingerprint(v, "fact"),
+            source: spuIndVersionSideFingerprint(v, "source")
+        };
+    });
+    return out;
+}
+
+/**
+ * Ожидаемая конфигурация из намерения пользователя (черновик формы),
+ * а не из уже мутированного source_versions.
+ */
+function spuIndIntentExpectedAtFrom(draftSnap) {
+    const d = draftSnap || {};
+    return {
+        sources: Array.isArray(d.sources) ? d.sources : [],
+        aggregation_type: d.aggregation_type || "sum",
+        calc_mode: d.calc_mode || d.aggregation_type || "sum",
+        formula_expr: Array.isArray(d.formula_expr) ? d.formula_expr : [],
+        plan_formula_expr: Array.isArray(d.plan_formula_expr) ? d.plan_formula_expr : [],
+        plan_calc_mode: d.plan_calc_mode === "formula" ? "formula" : "manual"
+    };
+}
+
+/**
+ * Текст существующего confirm version-engine: дата, стороны, распространение.
+ * Не отдельный третий диалог — встраивается в needsConfirm.
+ */
+function spuIndFormatVersionCommitConfirm(plan, opts) {
+    const o = opts || {};
+    const fromIso = String(o.fromIso || (plan && plan.from) || "").trim();
+    const laterAction = String(o.laterAction || "until_next");
+    const sidesHint = o.sidesHint || "настройки показателя";
+    let msg = (plan && plan.message) || "Подтвердите изменение истории версий.";
+    const lines = (plan && plan.lines) || [];
+    if (lines.length) msg += "\n\n" + lines.join("\n");
+    msg += "\n\nДата начала действия: " + (fromIso || "—");
+    msg += "\nИзменяется: " + sidesHint;
+    if (laterAction === "propagate" || laterAction === "always_propagate") {
+        msg += "\nРаспространение на последующие версии: да (" + sidesHint + ").";
+    } else {
+        msg += "\nРаспространение на последующие версии: нет (только до следующей версии).";
+    }
+    msg += "\n\nПредыдущие версии не удаляются. Продолжить сохранение?";
+    return msg;
+}
+
+/**
+ * Предупреждение: until_next-сегмент не покрывает конец отчётной недели → ПФ недели на later.
+ * Календарь / spuVersionAt не меняет — только текст для UI.
+ */
+function spuIndUntilNextWeekEndNote(liveIt, fromIso, expectedAtFrom, sides) {
+    const from = String(fromIso || "").trim();
+    if (!from || !liveIt) return "";
+    const weekEnd = typeof spuIndAccountingWeekEndIso === "function"
+        ? spuIndAccountingWeekEndIso(from)
+        : from;
+    if (!weekEnd || weekEnd === from) return "";
+    if (typeof spuVersionAt !== "function") return "";
+    const vFrom = spuVersionAt(liveIt, from);
+    const vEnd = spuVersionAt(liveIt, weekEnd);
+    if (!vFrom || !vEnd) return "";
+    if (String(vFrom.version_id || "") === String(vEnd.version_id || "")
+        && String(vFrom.effective_from || "") === String(vEnd.effective_from || "")) {
+        return "";
+    }
+    const sideMap = sides || {};
+    let mismatch = false;
+    ["source", "fact", "plan"].forEach(function (side) {
+        if (!sideMap[side] || mismatch) return;
+        if (spuIndVersionSideFingerprint(expectedAtFrom, side)
+            !== spuIndVersionSideFingerprint(vEnd, side)) {
+            mismatch = true;
+        }
+    });
+    if (!mismatch) return "";
+    return "Интервал сохранён только до следующей версии. Конец отчётной недели ("
+        + weekEnd
+        + ") относится к более поздней версии — новая формула в План-факте этой недели не используется.";
+}
+
+/**
+ * Сверка сохранённого показателя с намерением пользователя.
+ * liveIt — подтверждённое состояние после записи (body.value POST /api/state/op
+ * читается сервером из next_payload после apply+persist; для management.indicators
+ * ApplySavedBranchLocal кладёт его в appData без полного GET).
+ * expectedAtFrom должен быть из черновика/подтверждённого действия, не из post-mutation echo.
+ * until_next: сверяем версию на fromIso (согласованный интервал), не конец недели.
+ * propagate: сверяем конец учётной недели (как План-факт).
+ */
+function spuIndVerifyVersionedSidesCommitted(liveIt, spec) {
+    const s = spec || {};
+    if (!liveIt) return { ok: false, message: "Сохранение не подтверждено: показатель не найден после записи." };
+    const fromIso = String(s.fromIso || "").trim();
+    if (!fromIso) return { ok: false, message: "Сохранение не подтверждено: отсутствует дата начала действия." };
+    const sides = {
+        source: !!(s.sides && s.sides.source),
+        fact: !!(s.sides && s.sides.fact),
+        plan: !!(s.sides && s.sides.plan)
+    };
+    if (!sides.source && !sides.fact && !sides.plan) return { ok: true };
+    const expectedAtFrom = s.expectedAtFrom || {};
+    const laterAction = String(s.laterAction || "until_next");
+    const weekEnd = typeof spuIndAccountingWeekEndIso === "function"
+        ? spuIndAccountingWeekEndIso(fromIso)
+        : fromIso;
+    const asOfCheck = laterAction === "until_next" ? fromIso : weekEnd;
+    const liveV = (typeof spuVersionAt === "function")
+        ? spuVersionAt(liveIt, asOfCheck)
+        : null;
+    if (!liveV) {
+        return { ok: false, message: "Сохранение не подтверждено: на выбранной неделе нет активной версии." };
+    }
+    ["source", "fact", "plan"].forEach(function (side) {
+        if (!sides[side]) return;
+        if (s.__failed) return;
+        const expFp = spuIndVersionSideFingerprint(expectedAtFrom, side);
+        const gotFp = spuIndVersionSideFingerprint(liveV, side);
+        if (expFp !== gotFp) {
+            s.__failed = "Сохранение не подтверждено: сторона «" + side + "» на неделе " + fromIso + " отличается от подтверждённой.";
+        }
+    });
+    if (s.__failed) return { ok: false, message: s.__failed };
+
+    const beforeById = s.beforeVersionsById || null;
+    if (beforeById) {
+        ((liveIt && liveIt.source_versions) || []).forEach(function (v) {
+            if (!v || s.__failed) return;
+            const id = String(v.version_id || "").trim();
+            const prev = id ? beforeById[id] : null;
+            if (!prev) return;
+            const prevFrom = String(prev.effective_from || "");
+            if (!prevFrom || prevFrom >= fromIso) return;
+            ["source", "fact", "plan"].forEach(function (side) {
+                if (s.__failed) return;
+                if (spuIndVersionSideFingerprint(v, side) !== prev[side]) {
+                    s.__failed = "Сохранение не подтверждено: история до " + fromIso + " изменена (версия " + id + ", сторона «" + side + "»).";
+                }
+            });
+        });
+        if (s.__failed) return { ok: false, message: s.__failed };
+    }
+
+    const laterList = typeof spuIndLaterVersionsAfter === "function"
+        ? spuIndLaterVersionsAfter(liveIt, fromIso)
+        : [];
+    if (laterAction === "propagate" || laterAction === "always_propagate") {
+        laterList.forEach(function (v) {
+            if (!v || s.__failed) return;
+            ["source", "fact", "plan"].forEach(function (side) {
+                if (!sides[side] || s.__failed) return;
+                const expFp = spuIndVersionSideFingerprint(expectedAtFrom, side);
+                const gotFp = spuIndVersionSideFingerprint(v, side);
+                if (expFp !== gotFp) {
+                    s.__failed = "Сохранение не подтверждено: сторона «" + side
+                        + "» на последующей версии не совпала с подтверждённым действием.";
+                }
+            });
+        });
+        if (s.__failed) return { ok: false, message: s.__failed };
+    } else if (laterAction === "until_next" && beforeById) {
+        laterList.forEach(function (v) {
+            if (!v || s.__failed) return;
+            const id = String(v.version_id || "").trim();
+            const prev = id ? beforeById[id] : null;
+            if (!prev) return;
+            ["source", "fact", "plan"].forEach(function (side) {
+                if (!sides[side] || s.__failed) return;
+                if (spuIndVersionSideFingerprint(v, side) !== prev[side]) {
+                    s.__failed = "Сохранение не подтверждено: при «только до следующей» поздняя версия " + id
+                        + " изменилась по стороне «" + side + "».";
+                }
+            });
+        });
+        if (s.__failed) return { ok: false, message: s.__failed };
+    }
+
+    const expectedVersions = s.expectedVersions || null;
+    if (expectedVersions) {
+        const liveSnap = spuIndVersionSnapshot(liveIt);
+        ["source", "fact", "plan"].forEach(function (side) {
+            if (!sides[side]) return;
+            if (s.__failed) return;
+            const keys = Object.keys(expectedVersions);
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                const exp = expectedVersions[k] && expectedVersions[k][side];
+                const got = liveSnap[k] && liveSnap[k][side];
+                if (exp !== got) {
+                    s.__failed = "Сохранение не подтверждено: сторона «" + side + "» в истории версий не совпала (ключ " + k + ").";
+                    break;
+                }
+            }
+        });
+        if (s.__failed) return { ok: false, message: s.__failed };
+    }
+    const weekEndNote = laterAction === "until_next"
+        ? (typeof spuIndUntilNextWeekEndNote === "function"
+            ? spuIndUntilNextWeekEndNote(liveIt, fromIso, expectedAtFrom, sides)
+            : "")
+        : "";
+    return { ok: true, weekEndNote: weekEndNote || "" };
+}
+
+/**
+ * Полная запись plan_* на последующие версии (как sources у WorkTime).
+ * Незатронутые fact/source later не меняет.
+ */
+function spuIndPropagatePlanFieldsToLater(it, fromIso, planFormula, planCalcMode) {
+    const later = typeof spuIndLaterVersionsAfter === "function"
+        ? spuIndLaterVersionsAfter(it, fromIso)
+        : [];
+    const fx = Array.isArray(planFormula) ? planFormula.map(function (t) { return t && typeof t === "object" ? Object.assign({}, t) : t; }) : [];
+    const mode = planCalcMode === "formula" ? "formula" : "manual";
+    later.forEach(function (v) {
+        if (!v) return;
+        v.plan_formula_expr = fx.map(function (t) { return t && typeof t === "object" ? Object.assign({}, t) : t; });
+        v.plan_calc_mode = mode;
+    });
+    return later.length;
+}
+
 function spuIndOnFormulaEffectiveFromChange(el) {
     const raw = el && el.value != null ? el.value : spuIndFormFormulaEffectiveFrom;
     const norm = spuIndNormalizeEffectiveFromInput(raw);
@@ -50653,6 +50921,165 @@ function refreshSpuOrgIndicatorFields(preset) {
     renderSpuIndSourcesBox();
 }
 
+/**
+ * Ядро versioned-save ветки WorkTime (commit → confirm → always-propagate sources/plan → verify spec).
+ * Вызывается из saveSpuOrgIndicator; доступно для изолированных тестов без зеркала логики.
+ * opts: { indicatorId, openedSnap, onRestore }
+ * Возвращает { ok, cancelled, blocked, message, effFrom, worktimeSaveVerify, versionedSaveVerify }.
+ */
+function spuIndCommitWorktimeVersionedSave(it, opts) {
+    opts = opts || {};
+    const keepId = opts.indicatorId || (it && it.indicator_id) || "";
+    const onRestore = typeof opts.onRestore === "function" ? opts.onRestore : function () {};
+    if (!it) return { ok: false, message: "нет показателя" };
+
+    let effFromWt = "";
+    if (opts.effectiveFrom) {
+        const normO = typeof spuIndNormalizeEffectiveFromInput === "function"
+            ? spuIndNormalizeEffectiveFromInput(opts.effectiveFrom)
+            : { ok: true, iso: String(opts.effectiveFrom || "").trim() };
+        if (!normO.ok || !normO.iso) {
+            return { ok: false, message: (normO && normO.message) || "Укажите неделю начала действия источника." };
+        }
+        effFromWt = normO.iso;
+    } else {
+        const effElWt = typeof document !== "undefined" && document.getElementById
+            ? document.getElementById("spuIndFormulaEffectiveFrom")
+            : null;
+        if (effElWt && effElWt.value) spuIndFormFormulaEffectiveFrom = effElWt.value;
+        if (!spuIndFormFormulaEffectiveFrom && typeof spuIndDefaultEffectiveFromIso === "function") {
+            spuIndFormFormulaEffectiveFrom = spuIndDefaultEffectiveFromIso();
+        }
+        const normEffWt = typeof spuIndNormalizeEffectiveFromInput === "function"
+            ? spuIndNormalizeEffectiveFromInput(spuIndFormFormulaEffectiveFrom)
+            : { ok: true, iso: String(spuIndFormFormulaEffectiveFrom || "").trim(), normalized: false };
+        if (!normEffWt.ok || !normEffWt.iso) {
+            return { ok: false, message: (normEffWt && normEffWt.message) || "Укажите неделю начала действия источника." };
+        }
+        if (normEffWt.normalized) {
+            spuIndFormFormulaEffectiveFrom = normEffWt.iso;
+            if (effElWt) effElWt.value = normEffWt.iso;
+            toast(normEffWt.message, "info");
+        }
+        effFromWt = normEffWt.iso;
+    }
+
+    const draftSourcesWt = (it.sources || []).map(function (s) { return spuNewSourceRow(s); });
+    const openedSnapWt = opts.openedSnap || spuIndFormOpenedCfg || spuIndSnapshotOpenedCfg({});
+    const draftSnapWt = spuIndSnapshotOpenedCfg({
+        sources: it.sources,
+        aggregation_type: it.aggregation_type,
+        calc_mode: it.calc_mode,
+        formula_expr: it.formula_expr,
+        plan_formula_expr: it.plan_formula_expr,
+        plan_calc_mode: it.plan_calc_mode
+    });
+    const sourceDirtyWt = spuIndCfgFactFingerprint(draftSnapWt) !== spuIndCfgFactFingerprint(openedSnapWt);
+    const planDirtyWt = spuIndCfgPlanFingerprint(draftSnapWt) !== spuIndCfgPlanFingerprint(openedSnapWt);
+    const beforeByIdWt = typeof spuIndVersionsByIdFingerprint === "function"
+        ? spuIndVersionsByIdFingerprint(it)
+        : null;
+    const intentExpectedWt = typeof spuIndIntentExpectedAtFrom === "function"
+        ? spuIndIntentExpectedAtFrom(draftSnapWt)
+        : draftSnapWt;
+
+    let commitOptsWt = {
+        effectiveFrom: effFromWt,
+        planFormula: it.plan_formula_expr || [],
+        planCalcMode: it.plan_calc_mode || "manual",
+        confirm: false
+    };
+    let commitResWt = spuCommitSourceVersion(
+        it,
+        it.sources,
+        it.aggregation_type,
+        it.formula_expr,
+        it.calc_mode,
+        commitOptsWt
+    );
+    if (commitResWt && commitResWt.blocked) {
+        onRestore();
+        return { ok: false, blocked: true, message: commitResWt.message || "Сохранение источника заблокировано из‑за истории версий." };
+    }
+    if (commitResWt && commitResWt.needsConfirm && commitResWt.plan) {
+        const sidesHintWt = planDirtyWt
+            ? "источник факта WorkTime и формула плана (на последующие версии)"
+            : "источник факта WorkTime (на последующие версии)";
+        const msgWt = typeof spuIndFormatVersionCommitConfirm === "function"
+            ? spuIndFormatVersionCommitConfirm(commitResWt.plan, {
+                fromIso: effFromWt,
+                laterAction: "always_propagate",
+                sidesHint: sidesHintWt
+            })
+            : ((commitResWt.plan.message || "Подтвердите изменение истории версий источника.")
+                + "\n\nПредыдущие версии не удаляются. Продолжить сохранение?");
+        const confirmFn = typeof opts.confirmFn === "function"
+            ? opts.confirmFn
+            : function (m) { return window.confirm(m); };
+        if (!confirmFn(msgWt)) {
+            onRestore();
+            return { ok: false, cancelled: true, message: "Сохранение отменено." };
+        }
+        commitOptsWt.confirm = true;
+        commitResWt = spuCommitSourceVersion(
+            it,
+            it.sources,
+            it.aggregation_type,
+            it.formula_expr,
+            it.calc_mode,
+            commitOptsWt
+        );
+        if (!commitResWt || !commitResWt.ok) {
+            onRestore();
+            return { ok: false, message: (commitResWt && commitResWt.message) || "Не удалось сохранить версии источника." };
+        }
+    } else if (commitResWt && !commitResWt.ok) {
+        onRestore();
+        return { ok: false, message: commitResWt.message || "Не удалось сохранить версии источника." };
+    }
+
+    if (typeof spuIndPropagateWorktimeSourcesToLater === "function") {
+        spuIndPropagateWorktimeSourcesToLater(
+            it,
+            effFromWt,
+            draftSourcesWt,
+            it.aggregation_type,
+            it.calc_mode
+        );
+    }
+    if (planDirtyWt && typeof spuIndPropagatePlanFieldsToLater === "function") {
+        spuIndPropagatePlanFieldsToLater(
+            it,
+            effFromWt,
+            draftSnapWt.plan_formula_expr,
+            draftSnapWt.plan_calc_mode
+        );
+    }
+
+    return {
+        ok: true,
+        effFrom: effFromWt,
+        mode: commitResWt && commitResWt.mode,
+        worktimeSaveVerify: {
+            indicatorId: keepId,
+            fromIso: effFromWt,
+            sources: draftSourcesWt.map(function (s) { return spuNewSourceRow(s); })
+        },
+        versionedSaveVerify: {
+            indicatorId: keepId,
+            fromIso: effFromWt,
+            laterAction: "propagate",
+            sides: {
+                source: !!sourceDirtyWt,
+                fact: !!sourceDirtyWt,
+                plan: !!planDirtyWt
+            },
+            expectedAtFrom: intentExpectedWt,
+            beforeVersionsById: beforeByIdWt
+        }
+    };
+}
+
 function saveSpuOrgIndicator(opts) {
     opts = opts || {};
     if (!canEditSpuStructure() && !canEditMgmtIndicators()) return;
@@ -50676,6 +51103,8 @@ function saveSpuOrgIndicator(opts) {
     }
     let calc = ((document.getElementById("spuIndAgg") || {}).value || "sum");
     let sources = [];
+    let worktimeSaveVerify = null;
+    let versionedSaveVerify = null;
     if (kind === "calculated") {
         calc = "formula";
         const tokens = (spuIndFormFormula || []).slice();
@@ -50929,6 +51358,45 @@ function saveSpuOrgIndicator(opts) {
                 toast(normEffMan.message, "info");
             }
             const effFromMan = normEffMan.iso;
+            const openedSnapMan = spuIndFormOpenedCfg || (typeof spuIndSnapshotOpenedCfg === "function"
+                ? spuIndSnapshotOpenedCfg({})
+                : {});
+            const draftSnapMan = typeof spuIndSnapshotOpenedCfg === "function"
+                ? spuIndSnapshotOpenedCfg({
+                    sources: [],
+                    aggregation_type: "none",
+                    calc_mode: "none",
+                    formula_expr: [],
+                    plan_formula_expr: it.plan_formula_expr,
+                    plan_calc_mode: it.plan_calc_mode
+                })
+                : {
+                    plan_formula_expr: it.plan_formula_expr || [],
+                    plan_calc_mode: it.plan_calc_mode || "manual"
+                };
+            const planDirtyMan = typeof spuIndCfgPlanFingerprint === "function"
+                ? spuIndCfgPlanFingerprint(draftSnapMan) !== spuIndCfgPlanFingerprint(openedSnapMan)
+                : true;
+            const beforeByIdMan = typeof spuIndVersionsByIdFingerprint === "function"
+                ? spuIndVersionsByIdFingerprint(it)
+                : null;
+            const laterVersMan = typeof spuIndLaterVersionsAfter === "function"
+                ? spuIndLaterVersionsAfter(it, effFromMan)
+                : [];
+            const curWeekStartMan = typeof spuIndDefaultEffectiveFromIso === "function"
+                ? spuIndDefaultEffectiveFromIso()
+                : effFromMan;
+            let laterActionMan = "until_next";
+            if (planDirtyMan && laterVersMan.length && String(effFromMan) < String(curWeekStartMan)) {
+                laterActionMan = typeof spuIndAskLaterVersionsAction === "function"
+                    ? spuIndAskLaterVersionsAction(laterVersMan, effFromMan, [], "формула плана")
+                    : "until_next";
+                if (laterActionMan === "cancel") {
+                    spuIndRestoreManualPlanFields();
+                    toast("Сохранение отменено.", "error");
+                    return;
+                }
+            }
             let commitOptsMan = {
                 effectiveFrom: effFromMan,
                 planFormula: it.plan_formula_expr || [],
@@ -50949,10 +51417,14 @@ function saveSpuOrgIndicator(opts) {
                 return;
             }
             if (commitResMan && commitResMan.needsConfirm && commitResMan.plan) {
-                const msgMan = (commitResMan.plan.message || "Подтвердите изменение истории версий.")
-                    + "\n\n"
-                    + ((commitResMan.plan.lines || []).join("\n"))
-                    + "\n\nПредыдущие версии не удаляются. Продолжить сохранение?";
+                const msgMan = typeof spuIndFormatVersionCommitConfirm === "function"
+                    ? spuIndFormatVersionCommitConfirm(commitResMan.plan, {
+                        fromIso: effFromMan,
+                        laterAction: laterActionMan,
+                        sidesHint: "формула плана"
+                    })
+                    : ((commitResMan.plan.message || "Подтвердите изменение истории версий.")
+                        + "\n\nПредыдущие версии не удаляются. Продолжить сохранение?");
                 if (!window.confirm(msgMan)) {
                     spuIndRestoreManualPlanFields();
                     toast("Сохранение отменено.", "error");
@@ -50977,6 +51449,16 @@ function saveSpuOrgIndicator(opts) {
                 toast(commitResMan.message || "Не удалось сохранить версии формулы плана.", "error");
                 return;
             }
+            /* Manual/One_c: plan на later только при явном propagate (без тихой перезаписи). */
+            if (laterActionMan === "propagate" && planDirtyMan
+                && typeof spuIndPropagatePlanFieldsToLater === "function") {
+                spuIndPropagatePlanFieldsToLater(
+                    it,
+                    effFromMan,
+                    draftSnapMan.plan_formula_expr,
+                    draftSnapMan.plan_calc_mode
+                );
+            }
             /* Согласовать top-level plan_* с активной версией на дату действия. */
             try {
                 const cfgMan = typeof spuConfigRecordFromVersion === "function"
@@ -50987,10 +51469,22 @@ function saveSpuOrgIndicator(opts) {
                     it.plan_calc_mode = cfgMan.plan_calc_mode === "formula" ? "formula" : "manual";
                 }
             } catch (errCfgMan) {}
+            {
+                versionedSaveVerify = {
+                    indicatorId: keepId,
+                    fromIso: effFromMan,
+                    laterAction: laterActionMan,
+                    sides: { source: false, fact: false, plan: !!planDirtyMan },
+                    expectedAtFrom: typeof spuIndIntentExpectedAtFrom === "function"
+                        ? spuIndIntentExpectedAtFrom(draftSnapMan)
+                        : draftSnapMan,
+                    beforeVersionsById: beforeByIdMan
+                };
+            }
         }
         // Карточка показателя: узкий OPS веток management (без полного collect appData).
         // Маршруты shopMetricCatalog здесь не трогаем — только manual/one_c.
-        wtPersistMgmtBranches({
+        Promise.resolve(wtPersistMgmtBranches({
             plans: !!planVal,
             facts: !!document.getElementById("spuIndFact"),
             indicators: true
@@ -50998,17 +51492,29 @@ function saveSpuOrgIndicator(opts) {
             planIndicatorIds: planVal ? [keepId] : null,
             factIndicatorIds: document.getElementById("spuIndFact") ? [keepId] : null,
             indicatorIds: [keepId],
-            paint: function () {
-                closeMgmtModal();
-                if (mgmtTab === "structure") spuStructureTab = "indicators";
-                renderManagement();
-            },
-            okToast: "Показатель сохранён."
+            okToast: ""
+        })).then(function (okSaveManual) {
+            if (!okSaveManual) return false;
+            const liveManual = ((appData.management && appData.management.indicators) || []).find(function (x) {
+                return x && x.indicator_id === keepId;
+            }) || null;
+            if (versionedSaveVerify && typeof spuIndVerifyVersionedSidesCommitted === "function") {
+                const vman = spuIndVerifyVersionedSidesCommitted(liveManual, versionedSaveVerify);
+                if (!vman.ok) {
+                    toast(vman.message || "Сохранение не подтверждено: версия плана не совпала.", "error");
+                    return false;
+                }
+                if (vman.weekEndNote) toast(vman.weekEndNote, "info");
+            }
+            closeMgmtModal();
+            if (mgmtTab === "structure") spuStructureTab = "indicators";
+            renderManagement();
+            toast("Показатель сохранён.", "success");
+            return true;
         });
         return;
     }
     const first = sources[0] || { source_type: "calculated" };
-    let worktimeSaveVerify = null;
     const formulaFieldRollback = (kind === "calculated" || calc === "formula" || kind === "worktime")
         ? {
             formula_expr: Array.isArray(it.formula_expr) ? JSON.parse(JSON.stringify(it.formula_expr)) : [],
@@ -51176,9 +51682,14 @@ function saveSpuOrgIndicator(opts) {
         const laterVers = typeof spuIndLaterVersionsAfter === "function"
             ? spuIndLaterVersionsAfter(it, effFrom)
             : [];
+        const beforeByIdCalc = typeof spuIndVersionsByIdFingerprint === "function"
+            ? spuIndVersionsByIdFingerprint(it)
+            : null;
+        const intentExpectedCalc = typeof spuIndIntentExpectedAtFrom === "function"
+            ? spuIndIntentExpectedAtFrom(draftSnap)
+            : draftSnap;
         let laterAction = "until_next";
         let preFactProp = null;
-        let prePlanProp = null;
         if ((factDirty || planDirty) && laterVers.length && String(effFrom) < String(curWeekStart)) {
             const divergentNotes = [];
             laterVers.forEach(function (v) {
@@ -51209,25 +51720,15 @@ function saveSpuOrgIndicator(opts) {
                 toast("Сохранение отменено.", "error");
                 return;
             }
-            if (laterAction === "propagate") {
-                if (factDirty) {
-                    preFactProp = spuIndPreflightPropagateSideToLater(it, effFrom, "fact", {
-                        openedFx: openedSnap.formula_expr,
-                        draftFx: draftSnap.formula_expr
-                    });
-                    if (!preFactProp.ok) {
-                        spuIndRestoreFormulaFields();
-                        toast(preFactProp.message || "Безопасное распространение факта невозможно.", "error");
-                        return;
-                    }
-                }
-                if (planDirty) {
-                    prePlanProp = spuIndPreflightPropagatePlanToLater(it, effFrom, openedSnap, draftSnap);
-                    if (!prePlanProp.ok) {
-                        spuIndRestoreFormulaFields();
-                        toast(prePlanProp.message || "Безопасное распространение плана невозможно.", "error");
-                        return;
-                    }
+            if (laterAction === "propagate" && factDirty) {
+                preFactProp = spuIndPreflightPropagateSideToLater(it, effFrom, "fact", {
+                    openedFx: openedSnap.formula_expr,
+                    draftFx: draftSnap.formula_expr
+                });
+                if (!preFactProp.ok) {
+                    spuIndRestoreFormulaFields();
+                    toast(preFactProp.message || "Безопасное распространение факта невозможно.", "error");
+                    return;
                 }
             }
         }
@@ -51244,10 +51745,17 @@ function saveSpuOrgIndicator(opts) {
             return;
         }
         if (commitRes && commitRes.needsConfirm && commitRes.plan) {
-            const msg = (commitRes.plan.message || "Подтвердите изменение истории версий.")
-                + "\n\n"
-                + ((commitRes.plan.lines || []).join("\n"))
-                + "\n\nПредыдущие версии не удаляются. Продолжить сохранение?";
+            const sidesHintCalc = (factDirty && planDirty)
+                ? "формула факта и формула плана"
+                : (factDirty ? "формула факта" : "формула плана");
+            const msg = typeof spuIndFormatVersionCommitConfirm === "function"
+                ? spuIndFormatVersionCommitConfirm(commitRes.plan, {
+                    fromIso: effFrom,
+                    laterAction: laterAction,
+                    sidesHint: sidesHintCalc
+                })
+                : ((commitRes.plan.message || "Подтвердите изменение истории версий.")
+                    + "\n\nПредыдущие версии не удаляются. Продолжить сохранение?");
             if (!window.confirm(msg)) {
                 spuIndRestoreFormulaFields();
                 toast("Сохранение отменено.", "error");
@@ -51278,111 +51786,48 @@ function saveSpuOrgIndicator(opts) {
                 }
                 spuIndPropagateSideToLater(it, effFrom, "fact", pre2f);
             }
-            if (planDirty) {
-                const pre2p = spuIndPreflightPropagatePlanToLater(it, effFrom, openedSnap, draftSnap);
-                if (!pre2p.ok) {
-                    spuIndRestoreFormulaFields();
-                    toast(pre2p.message || "Распространение плана отменено: данные не записаны.", "error");
-                    return;
-                }
-                spuIndPropagateSideToLater(it, effFrom, "plan", pre2p);
+            if (planDirty && typeof spuIndPropagatePlanFieldsToLater === "function") {
+                /* Полная запись plan_* на later (намерение «применить ко всем»), не только operand-patch. */
+                spuIndPropagatePlanFieldsToLater(
+                    it,
+                    effFrom,
+                    draftSnap.plan_formula_expr,
+                    draftSnap.plan_calc_mode
+                );
             }
+        }
+        {
+            versionedSaveVerify = {
+                indicatorId: keepId,
+                fromIso: effFrom,
+                laterAction: laterAction,
+                sides: {
+                    source: !!factDirty,
+                    fact: !!factDirty,
+                    plan: !!planDirty
+                },
+                expectedAtFrom: intentExpectedCalc,
+                beforeVersionsById: beforeByIdCalc
+            };
         }
     } else if (kind === "worktime") {
-        /* Обычный Work Time: version-engine + обязательный propagate на последующие недели.
-         * «Только до следующей версии» недопустимо: reopen берёт late open и возвращает старый mid. */
-        const effElWt = document.getElementById("spuIndFormulaEffectiveFrom");
-        if (effElWt && effElWt.value) spuIndFormFormulaEffectiveFrom = effElWt.value;
-        if (!spuIndFormFormulaEffectiveFrom && typeof spuIndDefaultEffectiveFromIso === "function") {
-            spuIndFormFormulaEffectiveFrom = spuIndDefaultEffectiveFromIso();
-        }
-        const normEffWt = typeof spuIndNormalizeEffectiveFromInput === "function"
-            ? spuIndNormalizeEffectiveFromInput(spuIndFormFormulaEffectiveFrom)
-            : { ok: true, iso: String(spuIndFormFormulaEffectiveFrom || "").trim(), normalized: false };
-        if (!normEffWt.ok || !normEffWt.iso) {
-            spuIndRestoreFormulaFields();
-            toast((normEffWt && normEffWt.message) || "Укажите неделю начала действия источника.", "error");
-            return;
-        }
-        if (normEffWt.normalized) {
-            spuIndFormFormulaEffectiveFrom = normEffWt.iso;
-            if (effElWt) effElWt.value = normEffWt.iso;
-            toast(normEffWt.message, "info");
-        }
-        const effFromWt = normEffWt.iso;
-        const draftSourcesWt = (it.sources || []).map(function (s) { return spuNewSourceRow(s); });
-        let commitOptsWt = {
-            effectiveFrom: effFromWt,
-            planFormula: it.plan_formula_expr || [],
-            planCalcMode: it.plan_calc_mode || "manual",
-            confirm: false
-        };
-        let commitResWt = spuCommitSourceVersion(
-            it,
-            it.sources,
-            it.aggregation_type,
-            it.formula_expr,
-            it.calc_mode,
-            commitOptsWt
-        );
-        if (commitResWt && commitResWt.blocked) {
-            spuIndRestoreFormulaFields();
-            toast(commitResWt.message || "Сохранение источника заблокировано из‑за истории версий.", "error");
-            return;
-        }
-        if (commitResWt && commitResWt.needsConfirm && commitResWt.plan) {
-            const msgWt = (commitResWt.plan.message || "Подтвердите изменение истории версий источника.")
-                + "\n\n"
-                + ((commitResWt.plan.lines || []).join("\n"))
-                + "\n\nПредыдущие версии не удаляются. Продолжить сохранение?";
-            if (!window.confirm(msgWt)) {
-                spuIndRestoreFormulaFields();
+        /* Обычный Work Time: version-engine + обязательный propagate (ядро spuIndCommitWorktimeVersionedSave). */
+        const wtCore = typeof spuIndCommitWorktimeVersionedSave === "function"
+            ? spuIndCommitWorktimeVersionedSave(it, {
+                indicatorId: keepId,
+                onRestore: spuIndRestoreFormulaFields
+            })
+            : { ok: false, message: "Ядро сохранения WorkTime недоступно." };
+        if (!wtCore || !wtCore.ok) {
+            if (!(wtCore && wtCore.cancelled)) {
+                toast((wtCore && wtCore.message) || "Не удалось сохранить версии источника.", "error");
+            } else {
                 toast("Сохранение отменено.", "error");
-                return;
             }
-            commitOptsWt.confirm = true;
-            commitResWt = spuCommitSourceVersion(
-                it,
-                it.sources,
-                it.aggregation_type,
-                it.formula_expr,
-                it.calc_mode,
-                commitOptsWt
-            );
-            if (!commitResWt || !commitResWt.ok) {
-                spuIndRestoreFormulaFields();
-                toast((commitResWt && commitResWt.message) || "Не удалось сохранить версии источника.", "error");
-                return;
-            }
-        } else if (commitResWt && !commitResWt.ok) {
-            spuIndRestoreFormulaFields();
-            toast(commitResWt.message || "Не удалось сохранить версии источника.", "error");
             return;
         }
-        /* С выбранной недели и далее — тот же источник, пока пользователь явно не сохранит другой. */
-        if (typeof spuIndPropagateWorktimeSourcesToLater === "function") {
-            spuIndPropagateWorktimeSourcesToLater(
-                it,
-                effFromWt,
-                draftSourcesWt,
-                it.aggregation_type,
-                it.calc_mode
-            );
-        }
-        const verifyLocalWt = typeof spuIndVerifyWorktimeSourcesCommitted === "function"
-            ? spuIndVerifyWorktimeSourcesCommitted(it, effFromWt, draftSourcesWt)
-            : { ok: true };
-        if (!verifyLocalWt.ok) {
-            spuIndRestoreFormulaFields();
-            toast(verifyLocalWt.message
-                || "Сохранение не подтверждено: источник на неделях не совпал с выбором.", "error");
-            return;
-        }
-        worktimeSaveVerify = {
-            indicatorId: keepId,
-            fromIso: effFromWt,
-            sources: draftSourcesWt.map(function (s) { return spuNewSourceRow(s); })
-        };
+        worktimeSaveVerify = wtCore.worktimeSaveVerify || null;
+        versionedSaveVerify = wtCore.versionedSaveVerify || null;
     } else {
         spuCommitSourceVersion(it, it.sources, it.aggregation_type, it.formula_expr, it.calc_mode, {
             planFormula: it.plan_formula_expr || [],
@@ -51449,18 +51894,30 @@ function saveSpuOrgIndicator(opts) {
         renderManagement();
     }
     function spuOrgIndicatorVerifyAfterServerOk() {
-        if (!worktimeSaveVerify) return { ok: true };
+        let weekEndNote = "";
         const live = ((appData.management && appData.management.indicators) || []).find(function (x) {
+            return x && x.indicator_id === (worktimeSaveVerify && worktimeSaveVerify.indicatorId
+                || versionedSaveVerify && versionedSaveVerify.indicatorId);
+        }) || null;
+        if (versionedSaveVerify && typeof spuIndVerifyVersionedSidesCommitted === "function") {
+            const v = spuIndVerifyVersionedSidesCommitted(live, versionedSaveVerify);
+            if (!v.ok) return v;
+            weekEndNote = v.weekEndNote || "";
+        }
+        if (!worktimeSaveVerify) return { ok: true, weekEndNote: weekEndNote };
+        const liveW = ((appData.management && appData.management.indicators) || []).find(function (x) {
             return x && x.indicator_id === worktimeSaveVerify.indicatorId;
         }) || null;
         if (typeof spuIndVerifyWorktimeSourcesCommitted !== "function") {
-            return { ok: !!live };
+            return { ok: !!liveW, weekEndNote: weekEndNote };
         }
-        return spuIndVerifyWorktimeSourcesCommitted(
-            live,
+        const srcV = spuIndVerifyWorktimeSourcesCommitted(
+            liveW,
             worktimeSaveVerify.fromIso,
             worktimeSaveVerify.sources
         );
+        if (!srcV || !srcV.ok) return srcV || { ok: false };
+        return { ok: true, weekEndNote: weekEndNote, message: srcV.message || "" };
     }
     Promise.resolve(wtPersistMgmtBranches({ indicators: true }, {
         indicatorIds: [keepId],
@@ -51476,6 +51933,7 @@ function saveSpuOrgIndicator(opts) {
                 || "Сервер подтвердил запись, но сохранённый источник не совпал с выбором. Форма не закрыта — повторите сохранение.", "error");
             return false;
         }
+        if (verifySrv.weekEndNote) toast(verifySrv.weekEndNote, "info");
         if (!planVal) {
             toast("Показатель сохранён.", "success");
             spuOrgIndicatorPersistPaint();
@@ -51496,6 +51954,7 @@ function saveSpuOrgIndicator(opts) {
                     || "Сервер подтвердил запись, но сохранённый источник не совпал с выбором. Форма не закрыта — повторите сохранение.", "error");
                 return false;
             }
+            if (verifySrv2.weekEndNote) toast(verifySrv2.weekEndNote, "info");
             toast("Показатель сохранён.", "success");
             spuOrgIndicatorPersistPaint();
             return true;
