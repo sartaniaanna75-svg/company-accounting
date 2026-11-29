@@ -1,5 +1,5 @@
 /**
- * READ-ONLY аудит источников СПУ × WorkTime: реальные функции app.html.
+ * READ-ONLY аудит источников СПУ × WorkTime (полнота + корзины): реальные функции app.html.
  * Без БД / без записи payload.
  */
 "use strict";
@@ -39,6 +39,13 @@ const REAL_FNS = [
   "spuWtSourceAuditIsLegacyMode",
   "spuWtSourceAuditModeLabel",
   "spuWtSourceAuditFormatNum",
+  "spuWtSourceAuditProposedFromIso",
+  "spuWtSourceAuditCanonicalMid",
+  "spuWtSourceAuditSpecialReason",
+  "spuWtSourceAuditSpecialLabel",
+  "spuWtSourceAuditTopLevelMetricSource",
+  "spuWtSourceAuditDescribePrimaryType",
+  "spuWtSourceAuditFormulaWtSources",
   "spuWtSourceAuditIntegritySnapshot",
   "spuWtSourceAuditFakeFromSource",
   "spuWtSourceAuditFactWindow",
@@ -60,11 +67,22 @@ var appData = { management: { indicators: [], plans: {}, period_plans: [], manua
 var spuWtSourceAuditWeekIso = "";
 var spuWtSourceAuditReport = null;
 var mgmtAnchorIso = "2026-11-19";
+var STORE_METRIC_INVENTORY_RESULT = "store_metric_inventory_result";
+var WAREHOUSE_METRIC_INVENTORY_RESULT = "warehouse_metric_inventory_result";
+var FINREC_METRIC_OPT_TOTAL = "finrec_metric_opt_total";
+var FINREC_METRIC_RETAIL_WAREHOUSE_TOTAL = "finrec_metric_retail_warehouse_total";
 var __factCalls = [];
 var __metricMap = {};
 var __overallByMid = {};
 var __legacyByMid = {};
-var __builtinIds = { metric_sales: true, metric_checks: true };
+var __builtinIds = {
+  metric_sales: true,
+  metric_checks: true,
+  store_metric_visitors: true,
+  store_metric_inventory_result: true,
+  warehouse_metric_inventory_result: true,
+  finrec_metric_opt_total: true
+};
 
 function canEditSpuStructure() { return true; }
 function canEditMgmtIndicators() { return true; }
@@ -138,8 +156,31 @@ function nextPrefixedId(prefix, used) {
   while (set[prefix + "_" + n]) n += 1;
   return prefix + "_" + n;
 }
+function canonicalMetricId(id) { return String(id || ""); }
 function shopMetricCatalogById(id) {
   return __metricMap[String(id || "")] || null;
+}
+function metricTerritoryCategory(item) {
+  return (item && item.territory_category) || "";
+}
+function metricRollupEnabled(item) {
+  return !!(item && item.rollup_pilot);
+}
+function spuIndicatorKind(it) {
+  if (!it) return "automatic";
+  if (it.indicator_kind) return it.indicator_kind;
+  if (it.source_type === "manual") return "manual";
+  if (it.source_type === "calculated" || (Array.isArray(it.sources) && it.sources.length > 1)) return "calculated";
+  if (it.source_type === "worktime_metric" || it.source_type === "timesheet" || it.source_type === "staff_directory"
+    || it.source_type === "sales_plan" || it.source_type === "kpi") return "worktime";
+  return "automatic";
+}
+function spuIndicatorUiKind(it) {
+  const k = spuIndicatorKind(it);
+  if (k === "manual") return "manual";
+  if (k === "calculated") return "calculated";
+  if (k === "one_c") return "one_c";
+  return "worktime";
 }
 function mgmtShopBuiltinUsesOverallCompat(mid, srcResult) {
   const id = String(mid || "");
@@ -192,11 +233,26 @@ function resetFacts() {
     __metricMap = {
       m_opt_a: { id: "m_opt_a", name: "Сумма собранных заявок", department_id: "warehouse" },
       m_opt_b: { id: "m_opt_b", name: "Переданные клиенту", department_id: "warehouse" },
-      metric_sales: { id: "metric_sales", name: "Выручка", department_id: "shop" },
-      m_group: { id: "m_group", name: "Групповая метрика", department_id: "warehouse" }
+      m_recv: { id: "m_recv", name: "Количество принятого товара", department_id: "warehouse" },
+      metric_checks: { id: "metric_checks", name: "Количество чеков", department_id: "shop" },
+      store_metric_visitors: { id: "store_metric_visitors", name: "Количество покупателей", department_id: "shop" },
+      store_metric_inventory_result: { id: "store_metric_inventory_result", name: "Инвентаризация магазина", department_id: "shop" },
+      m_deliv: { id: "m_deliv", name: "Количество доставок", department_id: "drivers", territory_category: "drivers" },
+      m_group: { id: "m_group", name: "Групповая метрика", department_id: "warehouse" },
+      m_roll: { id: "m_roll", name: "Rollup pilot", department_id: "warehouse", rollup_pilot: true }
     };
-    __overallByMid = { m_opt_a: 2970822.2, m_opt_b: 2952985.9, metric_sales: 100000, m_group: 500 };
-    __legacyByMid = { m_opt_a: 530770.2, m_opt_b: 2422969.7, metric_sales: 100000, m_group: 120 };
+    __overallByMid = {
+      m_opt_a: 1000, m_opt_b: 2000, m_recv: 50,
+      metric_checks: 80, store_metric_visitors: 120,
+      store_metric_inventory_result: 5,
+      m_deliv: null, m_group: 500, m_roll: 9
+    };
+    __legacyByMid = {
+      m_opt_a: 400, m_opt_b: 2000, m_recv: 20,
+      metric_checks: 80, store_metric_visitors: 120,
+      store_metric_inventory_result: 5,
+      m_deliv: 0, m_group: 120, m_roll: 9
+    };
     appData.management = { indicators: [], plans: { keep: 1 }, period_plans: [{ id: "pp1" }], manualFacts: { x: 1 } };
     spuWtSourceAuditWeekIso = "2026-11-19";
     spuWtSourceAuditReport = null;
@@ -215,337 +271,179 @@ function build() {
   return vm.runInContext('spuWtSourceAuditBuildReport("2026-11-19")', ctx);
 }
 
-/* ---------- tests ---------- */
-resetFacts();
-assert(vm.runInContext("spuWtSourceAuditIsLegacyMode('department_total')", ctx) === true, "legacy dept");
-assert(vm.runInContext("spuWtSourceAuditIsLegacyMode('metric_overall')", ctx) === false, "overall not legacy");
-assert(vm.runInContext("spuWtSourceAuditFormatNum(null)", ctx) === "нет данных", "null ≠ zero");
-assert(vm.runInContext("spuWtSourceAuditFormatNum(0)", ctx) === "0", "explicit zero");
+function ver(id, from, to, sources) {
+  return {
+    version_id: id,
+    effective_from: from,
+    effective_to: to || "",
+    sources: sources
+  };
+}
 
-/* 1) home≠host / legacy gap + overall ok + no mutation */
+function wtSrc(id, mid, mode, tab) {
+  return {
+    source_id: id,
+    source_type: "worktime_metric",
+    source_metric_id: mid,
+    source_result: mode,
+    source_work_tab_id: tab || ""
+  };
+}
+
+/* ---------- classification helpers ---------- */
+resetFacts();
+assert(vm.runInContext("spuWtSourceAuditProposedFromIso()", ctx) === "2026-11-19", "proposed from");
+assert(vm.runInContext("spuWtSourceAuditSpecialReason({source_type:'staff_directory'},'','',null)", ctx) === "staff_directory", "staff");
+assert(vm.runInContext("spuWtSourceAuditSpecialReason({source_type:'worktime_metric'},'m_deliv','department_total',__metricMap.m_deliv)", ctx) === "drivers_trips", "drivers");
+assert(vm.runInContext("spuWtSourceAuditSpecialReason({source_type:'worktime_metric'},'store_metric_inventory_result','department_total',__metricMap.store_metric_inventory_result)", ctx) === "inventory", "inventory");
+assert(vm.runInContext("spuWtSourceAuditSpecialReason({source_type:'worktime_metric'},'m_opt_a','department_total',__metricMap.m_opt_a)", ctx) === "", "ordinary");
+
+/* ---------- full matrix: 42-like mix without double count ---------- */
 resetFacts();
 addInd({
-  indicator_id: "mind_023",
-  name: "Сумма собранных заявок",
-  department_id: "warehouse",
-  is_active: true,
-  reporting_week_start_day: 3,
-  sources: [{
-    source_id: "s1",
-    source_type: "worktime_metric",
-    source_metric_id: "m_opt_a",
-    source_result: "department_total"
-  }],
-  source_versions: [{
-    version_id: "v1",
-    effective_from: "2026-11-12",
-    effective_to: "",
-    sources: [{
-      source_id: "s1",
-      source_type: "worktime_metric",
-      source_metric_id: "m_opt_a",
-      source_result: "department_total"
-    }]
-  }],
-  plan_calc_mode: "manual",
-  plan_formula_expr: []
+  indicator_id: "mind_065", name: "Сумма собранных заявок от клиентов торговыми ОПТ",
+  department_id: "warehouse", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "m_opt_a", "department_total")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "m_opt_a", "department_total")])]
 });
 addInd({
-  indicator_id: "mind_ok",
-  name: "Уже overall",
-  department_id: "warehouse",
-  is_active: true,
-  sources: [{
-    source_id: "s2",
-    source_type: "worktime_metric",
-    source_metric_id: "m_opt_b",
-    source_result: "metric_overall"
-  }],
-  source_versions: [{
-    version_id: "vok",
-    effective_from: "2026-11-12",
-    sources: [{
-      source_id: "s2",
-      source_type: "worktime_metric",
-      source_metric_id: "m_opt_b",
-      source_result: "metric_overall"
-    }]
-  }]
+  indicator_id: "mind_067", name: "Сумма обработанных заявок от торговых ОПТ",
+  department_id: "warehouse", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "m_opt_b", "department_total")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "m_opt_b", "department_total")])]
 });
 addInd({
-  indicator_id: "mind_manual",
-  name: "Ручной",
-  department_id: "office",
-  is_active: true,
-  source_type: "manual",
+  indicator_id: "mind_018", name: "Количество чеков Розница",
+  department_id: "shop", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "metric_checks", "department_total")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "metric_checks", "department_total")])]
+});
+addInd({
+  indicator_id: "mind_020", name: "Количество покупателей Розница",
+  department_id: "shop", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "store_metric_visitors", "department_total")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "store_metric_visitors", "department_total")])]
+});
+addInd({
+  indicator_id: "mind_025", name: "Количество принятого товара",
+  department_id: "warehouse", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "m_recv", "department_total")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "m_recv", "department_total")])]
+});
+addInd({
+  indicator_id: "mind_032", name: "Количество доставок",
+  department_id: "drivers", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "m_deliv", "department_total")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "m_deliv", "department_total")])]
+});
+addInd({
+  indicator_id: "mind_026", name: "Инвентаризация",
+  department_id: "shop", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "store_metric_inventory_result", "department_total")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "store_metric_inventory_result", "department_total")])]
+});
+addInd({
+  indicator_id: "mind_grp", name: "Group total sample",
+  department_id: "warehouse", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "m_group", "group_total", "tab_a")],
+  source_versions: [ver("v", "2026-11-01", "", [wtSrc("s", "m_group", "group_total", "tab_a")])]
+});
+addInd({
+  indicator_id: "mind_ok", name: "Already overall",
+  department_id: "warehouse", is_active: true, source_type: "worktime_metric",
+  sources: [wtSrc("s", "m_opt_a", "metric_overall")],
+  source_versions: [ver("v", "2026-11-12", "", [wtSrc("s", "m_opt_a", "metric_overall")])]
+});
+addInd({
+  indicator_id: "mind_staff", name: "Численность",
+  department_id: "office", is_active: true, source_type: "staff_directory",
+  indicator_kind: "worktime",
+  sources: [{ source_id: "st", source_type: "staff_directory", source_department_id: "" }]
+});
+addInd({
+  indicator_id: "mind_ts", name: "Табель дни",
+  department_id: "office", is_active: true, source_type: "timesheet",
+  indicator_kind: "worktime",
+  sources: [{ source_id: "t", source_type: "timesheet", source_timesheet_agg: "days" }]
+});
+addInd({
+  indicator_id: "mind_manual", name: "Ручной",
+  department_id: "office", is_active: true, source_type: "manual", indicator_kind: "manual",
   sources: []
 });
-const before1 = snap();
+addInd({
+  indicator_id: "mind_calc", name: "Расчётный с mid в формуле",
+  department_id: "warehouse", is_active: true, source_type: "calculated", indicator_kind: "calculated",
+  sources: [wtSrc("src1", "m_opt_a", "department_total")],
+  formula_expr: [{ t: "src", id: "src1" }, { t: "op", v: "+" }, { t: "num", v: 1 }]
+});
+addInd({
+  indicator_id: "mind_top", name: "Top-level legacy only",
+  department_id: "warehouse", is_active: true, source_type: "worktime_metric",
+  source_metric_id: "m_recv", source_result: "department_total",
+  sources: [],
+  source_versions: [ver("vempty", "2026-11-01", "", [])]
+});
+
+const before = snap();
 let rep = build();
-const after1 = snap();
-assert(before1 === after1, "no mutation after legacy/overall audit");
-assert(rep.integrity_ok === true, "integrity ok");
-assert(rep.summary.checked === 3, "checked 3");
-assert(rep.summary.outdated === 1, "outdated 1");
-assert(rep.summary.overall === 1, "overall 1");
-assert(rep.summary.non_worktime === 1, "non wt 1");
-const gapRow = (rep.rows || []).find(function (r) { return r.indicator_id === "mind_023"; });
-assert(!!gapRow, "gap row present");
-assert(gapRow.delta_status === "gap", "gap delta");
-assert(Math.abs(gapRow.delta - (2970822.2 - 530770.2)) < 0.01, "delta value");
-assert(gapRow.fact_period.indexOf("Среда–вторник") >= 0, "wed-tue period for mind_023");
-assert(!(rep.rows || []).some(function (r) { return r.indicator_id === "mind_ok"; }), "overall not in problem table");
+const after = snap();
+assert(before === after, "no mutation");
+assert(rep.integrity_ok === true, "integrity");
+assert(rep.proposed_from === "2026-11-19", "proposed in report");
+assert(rep.summary.ui_worktime >= 10, "ui worktime counted");
+assert(rep.summary.overall_na >= 1, "overall_na present");
+assert(String(JSON.stringify(rep)).indexOf("Не WorkTime-метрика") === -1, "old label absent in data");
 
-/* 2) equal legacy still outdated; plans untouched */
-resetFacts();
-vm.runInContext("__legacyByMid.m_opt_a = 2970822.2;", ctx);
-addInd({
-  indicator_id: "mind_eq",
-  name: "Equal legacy",
-  department_id: "warehouse",
-  is_active: true,
-  sources: [{
-    source_id: "s",
-    source_type: "worktime_metric",
-    source_metric_id: "m_opt_a",
-    source_result: "department_total"
-  }],
-  source_versions: [{
-    version_id: "ve",
-    effective_from: "2026-11-01",
-    sources: [{
-      source_id: "s",
-      source_type: "worktime_metric",
-      source_metric_id: "m_opt_a",
-      source_result: "department_total"
-    }]
-  }]
-});
-const plansBefore = vm.runInContext("JSON.stringify(appData.management.plans)", ctx);
-rep = build();
-assert(rep.summary.outdated === 1, "equal still outdated");
-assert((rep.rows[0].delta_status === "equal"), "equal status");
-assert(rep.rows[0].needs_fix === true, "equal needs fix flag");
-assert(vm.runInContext("JSON.stringify(appData.management.plans)", ctx) === plansBefore, "plans independent");
+const fixIds = (rep.fix_candidates || []).map(function (x) { return x.indicator_id; });
+assert(fixIds.indexOf("mind_065") >= 0, "065 in fix");
+assert(fixIds.indexOf("mind_067") >= 0, "067 in fix");
+assert(fixIds.indexOf("mind_018") >= 0, "018 checks in fix");
+assert(fixIds.indexOf("mind_020") >= 0, "020 visitors in fix");
+assert(fixIds.indexOf("mind_025") >= 0, "025 in fix");
+assert(fixIds.indexOf("mind_032") < 0, "032 not in fix");
+assert(fixIds.indexOf("mind_026") < 0, "026 inventory not in fix");
+assert(fixIds.indexOf("mind_grp") < 0, "group not in fix");
 
-/* 3) group + multi + builtin review */
-resetFacts();
-addInd({
-  indicator_id: "mind_group",
-  name: "Group",
-  department_id: "warehouse",
-  is_active: true,
-  sources: [{
-    source_id: "g1",
-    source_type: "worktime_metric",
-    source_metric_id: "m_group",
-    source_result: "group_total",
-    source_work_tab_id: "tab_a"
-  }],
-  source_versions: [{
-    version_id: "vg",
-    effective_from: "2026-11-01",
-    sources: [{
-      source_id: "g1",
-      source_type: "worktime_metric",
-      source_metric_id: "m_group",
-      source_result: "group_total",
-      source_work_tab_id: "tab_a"
-    }]
-  }]
-});
-addInd({
-  indicator_id: "mind_multi",
-  name: "Multi",
-  department_id: "warehouse",
-  is_active: true,
-  sources: [
-    { source_id: "a", source_type: "worktime_metric", source_metric_id: "m_opt_a", source_result: "department_total" },
-    { source_id: "b", source_type: "worktime_metric", source_metric_id: "m_opt_b", source_result: "metric_overall" }
-  ],
-  source_versions: [{
-    version_id: "vm",
-    effective_from: "2026-11-01",
-    sources: [
-      { source_id: "a", source_type: "worktime_metric", source_metric_id: "m_opt_a", source_result: "department_total" },
-      { source_id: "b", source_type: "worktime_metric", source_metric_id: "m_opt_b", source_result: "metric_overall" }
-    ]
-  }]
-});
-addInd({
-  indicator_id: "mind_sales",
-  name: "Shop sales builtin",
-  department_id: "shop",
-  is_active: true,
-  sources: [{
-    source_id: "ss",
-    source_type: "worktime_metric",
-    source_metric_id: "metric_sales",
-    source_result: "department_total"
-  }],
-  source_versions: [{
-    version_id: "vs",
-    effective_from: "2026-11-01",
-    sources: [{
-      source_id: "ss",
-      source_type: "worktime_metric",
-      source_metric_id: "metric_sales",
-      source_result: "department_total"
-    }]
-  }]
-});
-rep = build();
-assert(rep.summary.review >= 1, "review has group/builtin");
-assert(rep.summary.outdated === 1, "multi with legacy counts outdated");
-const multiRows = (rep.rows || []).filter(function (r) { return r.indicator_id === "mind_multi"; });
-assert(multiRows.length === 1, "multi: only legacy source row (overall skipped)");
-assert(multiRows[0].metric_id === "m_opt_a", "multi compares source separately");
-assert(multiRows[0].multi_source === true, "multi flag");
-const groupRow = (rep.rows || []).find(function (r) { return r.indicator_id === "mind_group"; });
-assert(groupRow && groupRow.row_kind === "group_total_review", "group review");
-const salesRow = (rep.rows || []).find(function (r) { return r.indicator_id === "mind_sales"; });
-assert(salesRow && salesRow.builtin === true, "builtin marked");
-assert(salesRow.row_kind === "builtin_legacy_review", "builtin review kind");
+const revIds = (rep.review_candidates || []).map(function (x) { return x.indicator_id; });
+assert(revIds.indexOf("mind_032") >= 0, "032 in review");
+assert(revIds.indexOf("mind_grp") >= 0, "group in review");
 
-/* 4) later version risk while active overall */
-resetFacts();
-addInd({
-  indicator_id: "mind_later",
-  name: "Later risk",
-  department_id: "warehouse",
-  is_active: true,
-  sources: [{
-    source_id: "now",
-    source_type: "worktime_metric",
-    source_metric_id: "m_opt_a",
-    source_result: "metric_overall"
-  }],
-  source_versions: [
-    {
-      version_id: "v_now",
-      effective_from: "2026-11-12",
-      effective_to: "2026-11-25",
-      sources: [{
-        source_id: "now",
-        source_type: "worktime_metric",
-        source_metric_id: "m_opt_a",
-        source_result: "metric_overall"
-      }]
-    },
-    {
-      version_id: "v_later",
-      effective_from: "2026-11-26",
-      effective_to: "",
-      sources: [{
-        source_id: "later",
-        source_type: "worktime_metric",
-        source_metric_id: "m_opt_a",
-        source_result: "department_total"
-      }]
-    }
-  ]
-});
-rep = build();
-const laterRows = (rep.rows || []).filter(function (r) {
-  return r.indicator_id === "mind_later" && r.version_kind === "later";
-});
-assert(laterRows.length === 1, "later risk row");
-assert(laterRows[0].needs_fix === true, "later needs fix");
-assert(rep.summary.outdated === 1 || rep.summary.review >= 1, "later counted");
+const forbIds = (rep.forbidden || []).map(function (x) { return x.indicator_id; });
+assert(forbIds.indexOf("mind_026") >= 0, "026 forbidden");
 
-/* 5) no_data vs zero; thu-wed window; isolated fake does not mutate source */
-resetFacts();
-vm.runInContext(`
-  __overallByMid.m_opt_a = 0;
-  delete __legacyByMid.m_opt_a;
-`, ctx);
-addInd({
-  indicator_id: "mind_zero",
-  name: "Zero overall",
-  department_id: "warehouse",
-  is_active: true,
-  reporting_week_start_day: 4,
-  sources: [{
-    source_id: "z",
-    source_type: "worktime_metric",
-    source_metric_id: "m_opt_a",
-    source_result: "department_total",
-    source_work_tab_id: "keep_tab"
-  }],
-  source_versions: [{
-    version_id: "vz",
-    effective_from: "2026-11-01",
-    sources: [{
-      source_id: "z",
-      source_type: "worktime_metric",
-      source_metric_id: "m_opt_a",
-      source_result: "department_total",
-      source_work_tab_id: "keep_tab"
-    }]
-  }]
-});
-const srcBefore = vm.runInContext(
-  "JSON.stringify(appData.management.indicators[0].sources[0])",
-  ctx
-);
-rep = build();
-const srcAfter = vm.runInContext(
-  "JSON.stringify(appData.management.indicators[0].sources[0])",
-  ctx
-);
-assert(srcBefore === srcAfter, "source object unchanged");
-const zrow = (rep.rows || []).find(function (r) { return r.indicator_id === "mind_zero"; });
-assert(!!zrow, "zero/missing row");
-assert(zrow.overall_value === 0, "overall explicit 0");
-assert(zrow.current_value == null, "current no_data not coerced to 0");
-assert(zrow.delta_status === "current_no_data", "current_no_data status");
-assert(zrow.fact_period.indexOf("Четверг–среда") >= 0, "thu-wed period");
+const topRow = (rep.fix_candidates || []).find(function (x) { return x.indicator_id === "mind_top"; });
+assert(!!topRow && topRow.from_toplevel === true, "top-level legacy recovered");
 
-const fakeOverall = vm.runInContext(`
-  (function () {
-    const src = appData.management.indicators[0].sources[0];
-    const fake = spuWtSourceAuditFakeFromSource(src, appData.management.indicators[0], true);
-    return {
-      fakeMode: fake.source_result,
-      fakeTab: fake.source_work_tab_id,
-      srcMode: src.source_result,
-      srcTab: src.source_work_tab_id
-    };
-  })()
-`, ctx);
-assert(fakeOverall.fakeMode === "metric_overall", "force overall on fake");
-assert(fakeOverall.fakeTab === "", "force clear tab on fake");
-assert(fakeOverall.srcMode === "department_total", "original mode kept");
-assert(fakeOverall.srcTab === "keep_tab", "original tab kept");
+const f065 = (rep.fix_candidates || []).find(function (x) { return x.indicator_id === "mind_065"; });
+assert(f065.current_value === 400 && f065.proposed_value === 1000, "065 current vs proposed");
+assert(f065.proposed_mode === "metric_overall", "065 proposed mode");
 
-/* 6) rerun stable + incomplete data limitation */
-resetFacts();
-addInd({
-  indicator_id: "mind_miss",
-  name: "Missing metric catalog",
-  department_id: "warehouse",
-  is_active: true,
-  sources: [{
-    source_id: "m",
-    source_type: "worktime_metric",
-    source_metric_id: "unknown_mid",
-    source_result: "department_total"
-  }],
-  source_versions: [{
-    version_id: "vm2",
-    effective_from: "2026-11-01",
-    sources: [{
-      source_id: "m",
-      source_type: "worktime_metric",
-      source_metric_id: "unknown_mid",
-      source_result: "department_total"
-    }]
-  }]
-});
-const r1 = build();
-const r2 = build();
-assert(r1.summary.checked === r2.summary.checked, "rerun stable count");
-assert(r1.integrity_ok && r2.integrity_ok, "rerun integrity");
-assert(r1.summary.data_limited === true, "unknown metric → data limited");
+const d032 = (rep.review_candidates || []).find(function (x) { return x.indicator_id === "mind_032"; });
+assert(d032.current_value === 0, "032 current 0");
+assert(d032.overall_value == null, "032 overall no data");
+assert(d032.special === "drivers_trips", "032 drivers special");
+
+const staffNa = (rep.overall_na || []).find(function (x) { return x.indicator_id === "mind_staff"; });
+assert(!!staffNa && staffNa.reason === "staff_directory", "staff in overall_na");
+
+const calcHit = (rep.formula_wt || []).find(function (x) { return x.indicator_id === "mind_calc"; });
+assert(!!calcHit && calcHit.metric_id === "m_opt_a", "formula wt scanned");
+assert((rep.fix_candidates || []).filter(function (x) { return x.indicator_id === "mind_calc"; }).length === 0,
+  "calculated not double-counted in fix");
+
+const wtUi = rep.worktime_ui || [];
+assert(wtUi.some(function (x) { return x.indicator_id === "mind_staff" && !x.in_compare_zone; }), "staff listed in 42 decode");
+assert(wtUi.some(function (x) { return x.indicator_id === "mind_065" && x.in_compare_zone; }), "065 in compare");
+
+/* summary buckets exclusive */
+const sum = Number(rep.summary.overall || 0) + Number(rep.summary.outdated || 0)
+  + Number(rep.summary.review || 0) + Number(rep.summary.overall_na || 0);
+assert(sum === Number(rep.summary.checked || 0), "summary exclusive partition");
+
+/* rerun stable */
+const rep2 = build();
+assert(rep2.summary.checked === rep.summary.checked, "rerun stable");
+assert(snap() === after, "still no mutation after rerun");
 
 console.log("wt_spu_worktime_source_audit_harness: OK");

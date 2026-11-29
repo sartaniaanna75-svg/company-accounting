@@ -52549,6 +52549,135 @@ function spuWtSourceAuditFormatNum(v) {
     return n.toLocaleString("ru-RU", { maximumFractionDigits: 2, minimumFractionDigits: 0 });
 }
 
+/** Предварительная дата централизованного исправления (только preview, без записи). */
+function spuWtSourceAuditProposedFromIso() {
+    return "2026-11-19";
+}
+
+function spuWtSourceAuditCanonicalMid(mid) {
+    if (typeof canonicalMetricId === "function") return String(canonicalMetricId(mid) || mid || "");
+    return String(mid || "");
+}
+
+/** Спецмеханизм, который нельзя авто-переводить на metric_overall. */
+function spuWtSourceAuditSpecialReason(src, mid, mode, metric) {
+    const st = String((src && src.source_type) || "worktime_metric");
+    if (st === "timesheet") return "timesheet";
+    if (st === "staff_directory") return "staff_directory";
+    if (st === "sales_plan") return "sales_plan";
+    if (st === "kpi") return "kpi";
+    if (st === "finance" || st === "spu_indicator" || st === "manual" || st === "one_c_future") {
+        return st;
+    }
+    if (st !== "worktime_metric") return st || "other";
+    const id = spuWtSourceAuditCanonicalMid(mid);
+    if (!id) return "no_metric";
+    if (id === "store_metric_inventory_result"
+        || (typeof STORE_METRIC_INVENTORY_RESULT !== "undefined" && id === STORE_METRIC_INVENTORY_RESULT)) {
+        return "inventory";
+    }
+    if (id === "warehouse_metric_inventory_result"
+        || (typeof WAREHOUSE_METRIC_INVENTORY_RESULT !== "undefined" && id === WAREHOUSE_METRIC_INVENTORY_RESULT)) {
+        return "inventory";
+    }
+    if (id === "finrec_metric_opt_total"
+        || id === "finrec_metric_retail_warehouse_total"
+        || (typeof FINREC_METRIC_OPT_TOTAL !== "undefined" && id === FINREC_METRIC_OPT_TOTAL)
+        || (typeof FINREC_METRIC_RETAIL_WAREHOUSE_TOTAL !== "undefined" && id === FINREC_METRIC_RETAIL_WAREHOUSE_TOTAL)) {
+        return "finrec";
+    }
+    if (metric && typeof metricRollupEnabled === "function" && metricRollupEnabled(metric)) {
+        return "rollup";
+    }
+    if (metric && typeof metricTerritoryCategory === "function"
+        && metricTerritoryCategory(metric) === "drivers") {
+        return "drivers_trips";
+    }
+    if (String(mode || "") === "group_total") return "group_total";
+    return "";
+}
+
+function spuWtSourceAuditSpecialLabel(reason) {
+    const map = {
+        timesheet: "Табель",
+        staff_directory: "Справочник сотрудников (численность)",
+        sales_plan: "План продаж",
+        kpi: "KPI",
+        inventory: "Инвентаризация",
+        finrec: "Финконтроль",
+        drivers_trips: "Водительские рейсы / доставки",
+        rollup: "Rollup склада",
+        group_total: "Итого группы",
+        no_metric: "Метрика не указана",
+        finance: "Финансовая ссылка",
+        spu_indicator: "Ссылка на показатель СПУ",
+        manual: "Ручной источник",
+        one_c_future: "1С",
+        other: "Прочий спец. источник"
+    };
+    return map[reason] || reason || "Специальный источник";
+}
+
+/** Top-level legacy mid, если в version.sources нет worktime_metric. */
+function spuWtSourceAuditTopLevelMetricSource(it) {
+    if (!it) return null;
+    const st = String(it.source_type || "");
+    if (st && st !== "worktime_metric" && st !== "METRIC") return null;
+    const mid = String(it.source_metric_id || "").trim();
+    if (!mid) return null;
+    return {
+        source_id: "toplevel_legacy",
+        source_type: "worktime_metric",
+        source_metric_id: mid,
+        source_result: it.source_result || "department_total",
+        source_work_tab_id: it.source_work_tab_id || "",
+        source_submetric_id: it.source_submetric_id || "",
+        source_department_id: it.department_id || "",
+        _from_toplevel: true
+    };
+}
+
+function spuWtSourceAuditDescribePrimaryType(it, sources) {
+    const srcs = sources || [];
+    if (srcs.length) {
+        const types = [];
+        const seen = {};
+        srcs.forEach(function (s) {
+            const t = String((s && s.source_type) || "worktime_metric");
+            if (!seen[t]) {
+                seen[t] = true;
+                types.push(t);
+            }
+        });
+        if (types.length === 1) return types[0];
+        if (types.length > 1) return "multi:" + types.join("+");
+    }
+    return String((it && it.source_type) || "—");
+}
+
+/** WorkTime-источники из formula_expr (tok.t=src), без мутации. */
+function spuWtSourceAuditFormulaWtSources(it) {
+    const out = [];
+    const tokens = (it && Array.isArray(it.formula_expr)) ? it.formula_expr : [];
+    const srcById = {};
+    ((it && it.sources) || []).forEach(function (s) {
+        if (s && s.source_id) srcById[String(s.source_id)] = s;
+    });
+    tokens.forEach(function (tok) {
+        if (!tok || tok.t !== "src") return;
+        let s = null;
+        if (tok.id && srcById[String(tok.id)]) s = srcById[String(tok.id)];
+        if (!s && tok.source && typeof tok.source === "object") s = tok.source;
+        if (!s) return;
+        const st = String(s.source_type || "worktime_metric");
+        if (st !== "worktime_metric") return;
+        const mid = String(s.source_metric_id || "").trim();
+        if (!mid) return;
+        out.push(JSON.parse(JSON.stringify(s)));
+    });
+    return out;
+}
+
 function spuWtSourceAuditIntegritySnapshot() {
     const root = (appData && appData.management) || {};
     const inds = Array.isArray(root.indicators) ? root.indicators : [];
@@ -52715,6 +52844,7 @@ function spuWtSourceAuditVersionsToCheck(it, weekFrom, weekTo) {
 
 function spuWtSourceAuditBuildReport(weekAnchorIso) {
     const anchor = String(weekAnchorIso || spuWtSourceAuditDefaultWeekIso() || "").trim();
+    const proposedFrom = spuWtSourceAuditProposedFromIso();
     const before = spuWtSourceAuditIntegritySnapshot();
     const indicators = typeof spuManagedIndicators === "function"
         ? spuManagedIndicators(false).filter(function (it) {
@@ -52722,12 +52852,22 @@ function spuWtSourceAuditBuildReport(weekAnchorIso) {
         })
         : [];
     const rows = [];
+    const worktimeUiList = [];
+    const overallNaList = [];
+    const formulaWtList = [];
+    const fixCandidates = [];
+    const reviewCandidates = [];
+    const forbiddenList = [];
+    const seenBucket = {};
     const summary = {
         checked: 0,
         overall: 0,
         outdated: 0,
         review: 0,
+        overall_na: 0,
         non_worktime: 0,
+        ui_worktime: 0,
+        compare_zone: 0,
         data_limited: false,
         limitations: []
     };
@@ -52735,28 +52875,101 @@ function spuWtSourceAuditBuildReport(weekAnchorIso) {
         ? mgmtSpuReportingWeek(anchor)
         : { start_date: anchor, end_date: anchor };
 
+    function pushBucket(list, item) {
+        const id = item && item.indicator_id;
+        const key = String(id || "") + "|" + String(item.bucket || "") + "|" + String(item.metric_id || "") + "|" + String(item.version_id || "") + "|" + String(item.source_id || "");
+        if (seenBucket[key]) return;
+        seenBucket[key] = true;
+        list.push(item);
+    }
+
     indicators.forEach(function (it) {
         summary.checked += 1;
+        const uiKind = typeof spuIndicatorUiKind === "function" ? spuIndicatorUiKind(it) : "";
         const dayInfo = spuWtSourceAuditDays(it, anchor);
         const win = dayInfo.win || {};
         const days = dayInfo.days || [];
         const weekFrom = String(win.start_date || (weekHint && weekHint.start_date) || anchor);
         const weekTo = String(win.end_date || (weekHint && weekHint.end_date) || anchor);
         const versions = spuWtSourceAuditVersionsToCheck(it, weekFrom, weekTo);
+
+        /* Расчётные: mid только информационно (формула/sources), без зоны сравнения и без корзины fix. */
+        if (uiKind === "calculated") {
+            const fsrcs = spuWtSourceAuditFormulaWtSources(it);
+            const fromSources = [];
+            versions.forEach(function (ventry) {
+                ((ventry && ventry.sources) || []).forEach(function (s) {
+                    if (!s || (s.source_type || "worktime_metric") !== "worktime_metric") return;
+                    if (!String(s.source_metric_id || "").trim()) return;
+                    fromSources.push(s);
+                });
+            });
+            const merged = fsrcs.concat(fromSources);
+            const seenMid = {};
+            merged.forEach(function (fs) {
+                const mid = String(fs.source_metric_id || "");
+                const key = mid + "|" + String(fs.source_result || "");
+                if (seenMid[key]) return;
+                seenMid[key] = true;
+                const metric = typeof shopMetricCatalogById === "function" ? shopMetricCatalogById(mid) : null;
+                const mode = String(fs.source_result || it.source_result || "department_total");
+                const special = spuWtSourceAuditSpecialReason(fs, mid, mode, metric);
+                formulaWtList.push({
+                    indicator_id: it.indicator_id,
+                    name: it.name || it.indicator_id,
+                    metric_id: mid,
+                    metric_name: (metric && metric.name) || mid,
+                    mode: mode,
+                    mode_label: spuWtSourceAuditModeLabel(mode),
+                    special: special,
+                    special_label: special ? spuWtSourceAuditSpecialLabel(special) : "обычная метрика",
+                    note: "Источник в расчётном показателе (без двойного учёта в сводке mid)"
+                });
+            });
+            summary.overall_na += 1;
+            summary.non_worktime += 1;
+            overallNaList.push({
+                indicator_id: it.indicator_id,
+                name: it.name || it.indicator_id,
+                department: typeof spuIndicatorDisplayNodesLabel === "function"
+                    ? spuIndicatorDisplayNodesLabel(it)
+                    : String(it.department_id || ""),
+                ui_kind: "calculated",
+                primary_type: "calculated",
+                source_type_top: String(it.source_type || "calculated"),
+                reason: "calculated",
+                reason_label: "Расчётный показатель (сравнение overall к самому показателю неприменимо)"
+            });
+            return;
+        }
+
         let hasWtMetric = false;
         let hasOverallOnly = true;
-        let hasLegacy = false;
+        let hasLegacyOrdinary = false;
         let hasReview = false;
         let hasBuiltinLegacy = false;
         let wtSourceCountActive = 0;
+        let activeSourcesForType = [];
+        const factPeriodLabel = (win.rangeRu || (weekFrom + "–" + weekTo))
+            + (win.label ? (" · " + win.label) : "");
 
         versions.forEach(function (ventry) {
-            const srcs = (ventry.sources || []).filter(Boolean);
-            const wtSrcs = srcs.filter(function (s) {
+            let srcs = (ventry.sources || []).filter(Boolean);
+            let wtSrcs = srcs.filter(function (s) {
                 return s && (s.source_type || "worktime_metric") === "worktime_metric"
                     && String(s.source_metric_id || "").trim();
             });
-            if (ventry.kind === "active") wtSourceCountActive = wtSrcs.length;
+            if (ventry.kind === "active" && !wtSrcs.length) {
+                const top = spuWtSourceAuditTopLevelMetricSource(it);
+                if (top) {
+                    srcs = srcs.concat([top]);
+                    wtSrcs = [top];
+                }
+            }
+            if (ventry.kind === "active") {
+                wtSourceCountActive = wtSrcs.length;
+                activeSourcesForType = srcs.slice();
+            }
             if (!wtSrcs.length) return;
             hasWtMetric = true;
             if (wtSrcs.length > 1) hasReview = true;
@@ -52773,39 +52986,45 @@ function spuWtSourceAuditBuildReport(weekAnchorIso) {
                     ? shopMetricCatalogById(mid)
                     : null;
                 const metricName = (metric && metric.name) || mid || "—";
+                const special = spuWtSourceAuditSpecialReason(srcCopyForMode, mid, mode, metric);
                 const builtin = typeof mgmtShopBuiltinUsesOverallCompat === "function"
                     && mgmtShopBuiltinUsesOverallCompat(mid, mode);
                 const isOverall = mode === "metric_overall";
                 const isGroup = mode === "group_total";
                 const isLegacy = spuWtSourceAuditIsLegacyMode(mode);
+                const ordinaryLegacy = isLegacy && !special;
 
                 if (!isOverall) hasOverallOnly = false;
-                if (isLegacy && !builtin) hasLegacy = true;
-                if (isLegacy && builtin) {
+                if (ordinaryLegacy) hasLegacyOrdinary = true;
+                if (isLegacy && builtin && !special) {
                     hasBuiltinLegacy = true;
                     hasReview = true;
                 }
-                if (isGroup) hasReview = true;
-                if (ventry.kind === "later" && (isLegacy || isGroup)) hasReview = true;
+                if (isGroup || special === "group_total") hasReview = true;
+                if (special === "drivers_trips" || special === "inventory" || special === "finrec"
+                    || special === "rollup") {
+                    hasReview = true;
+                }
+                if (ventry.kind === "later" && (isLegacy || isGroup || special)) hasReview = true;
 
                 const currentFake = spuWtSourceAuditFakeFromSource(srcCopyForMode, it, false);
                 const overallFake = spuWtSourceAuditFakeFromSource(srcCopyForMode, it, true);
-                const curRead = spuWtSourceAuditReadFact(currentFake, days);
-                const ovRead = spuWtSourceAuditReadFact(overallFake, days);
-                if (curRead.status === "no_calc" || ovRead.status === "no_calc") {
+                const useCur = spuWtSourceAuditReadFact(currentFake, days);
+                const useOv = spuWtSourceAuditReadFact(overallFake, days);
+
+                if (useCur.status === "no_calc" || useOv.status === "no_calc") {
                     summary.data_limited = true;
                 }
-                if (!metric) {
-                    summary.data_limited = true;
-                }
+                if (!metric) summary.data_limited = true;
+
                 let delta = null;
                 let deltaStatus = "n/a";
-                if (curRead.value != null && ovRead.value != null) {
-                    delta = Number(ovRead.value) - Number(curRead.value);
+                if (useCur.value != null && useOv.value != null) {
+                    delta = Number(useOv.value) - Number(useCur.value);
                     deltaStatus = Math.abs(delta) < 1e-9 ? "equal" : "gap";
-                } else if (curRead.value == null && ovRead.value == null) {
+                } else if (useCur.value == null && useOv.value == null) {
                     deltaStatus = "no_data";
-                } else if (ovRead.value == null) {
+                } else if (useOv.value == null) {
                     deltaStatus = "overall_no_data";
                 } else {
                     deltaStatus = "current_no_data";
@@ -52813,30 +53032,36 @@ function spuWtSourceAuditBuildReport(weekAnchorIso) {
 
                 let rowKind = "ok";
                 let needsFix = false;
-                if (isOverall) {
+                let bucket = "";
+                if (special === "inventory" || special === "finrec" || special === "timesheet"
+                    || special === "staff_directory" || special === "sales_plan" || special === "kpi"
+                    || special === "rollup") {
+                    rowKind = "special_forbidden";
+                    bucket = "forbidden";
+                    needsFix = false;
+                } else if (special === "drivers_trips" || special === "group_total" || isGroup) {
+                    rowKind = special === "drivers_trips" ? "drivers_review" : "group_total_review";
+                    bucket = "review";
+                    needsFix = false;
+                } else if (isOverall) {
                     rowKind = "ok_overall";
                     needsFix = false;
-                } else if (isGroup) {
-                    rowKind = "group_total_review";
-                    needsFix = false;
-                } else if (isLegacy && builtin) {
-                    rowKind = "builtin_legacy_review";
-                    needsFix = false;
-                } else if (isLegacy) {
+                } else if (ordinaryLegacy || (isLegacy && builtin && !special)) {
+                    /* Builtin sales/checks/visitors: тот же overall-путь через compat — режим можно унифицировать. */
                     rowKind = deltaStatus === "gap" ? "legacy_gap" : "legacy_outdated";
+                    bucket = "fix";
                     needsFix = true;
-                } else if (ventry.kind === "later") {
+                } else if (ventry.kind === "later" && !isOverall) {
                     rowKind = "later_risk";
+                    bucket = "review";
                     needsFix = true;
                 } else {
                     rowKind = "review";
+                    bucket = "review";
                     needsFix = false;
                 }
 
-                /* В таблицу — только отклонения от целевого metric_overall. */
-                if (rowKind === "ok_overall") return;
-
-                rows.push({
+                const candBase = {
                     indicator_id: it.indicator_id,
                     name: it.name || it.indicator_id,
                     department: typeof spuIndicatorDisplayNodesLabel === "function"
@@ -52849,30 +53074,105 @@ function spuWtSourceAuditBuildReport(weekAnchorIso) {
                     version_id: ventry.version_id,
                     effective_from: ventry.effective_from,
                     effective_to: ventry.effective_to,
-                    fact_period: (win.rangeRu || (weekFrom + "–" + weekTo))
-                        + (win.label ? (" · " + win.label) : ""),
+                    proposed_from: proposedFrom,
+                    fact_period: factPeriodLabel,
                     mode: mode,
                     mode_label: spuWtSourceAuditModeLabel(mode),
-                    current_value: curRead.value,
-                    current_status: curRead.status,
-                    overall_value: ovRead.value,
-                    overall_status: ovRead.status,
+                    proposed_mode: "metric_overall",
+                    current_value: useCur.value,
+                    current_status: useCur.status,
+                    overall_value: useOv.value,
+                    overall_status: useOv.status,
+                    proposed_value: useOv.value,
                     delta: delta,
                     delta_status: deltaStatus,
                     row_kind: rowKind,
                     needs_fix: needsFix,
                     multi_source: wtSrcs.length > 1,
                     builtin: !!builtin,
-                    source_id: srcCopyForMode.source_id || ""
-                });
+                    special: special,
+                    special_label: special ? spuWtSourceAuditSpecialLabel(special) : "",
+                    from_toplevel: !!srcCopyForMode._from_toplevel,
+                    source_id: srcCopyForMode.source_id || "",
+                    bucket: bucket
+                };
+
+                if (bucket === "fix" && ventry.kind === "active") {
+                    pushBucket(fixCandidates, candBase);
+                } else if (bucket === "forbidden") {
+                    pushBucket(forbiddenList, candBase);
+                } else if (bucket === "review") {
+                    pushBucket(reviewCandidates, candBase);
+                }
+
+                if (rowKind === "ok_overall") return;
+
+                rows.push(candBase);
             });
         });
 
+        const primaryType = spuWtSourceAuditDescribePrimaryType(it, activeSourcesForType.length
+            ? activeSourcesForType
+            : ((it.sources) || []));
+
+        if (uiKind === "worktime") {
+            summary.ui_worktime += 1;
+            const excludeReason = hasWtMetric
+                ? ""
+                : (primaryType === "timesheet" || primaryType === "staff_directory"
+                    || primaryType === "sales_plan" || primaryType === "kpi"
+                    ? primaryType
+                    : (String(it.source_type || "") || "no_compare_mid"));
+            worktimeUiList.push({
+                indicator_id: it.indicator_id,
+                name: it.name || it.indicator_id,
+                department: typeof spuIndicatorDisplayNodesLabel === "function"
+                    ? spuIndicatorDisplayNodesLabel(it)
+                    : String(it.department_id || ""),
+                primary_type: primaryType,
+                source_type_top: String(it.source_type || ""),
+                in_compare_zone: hasWtMetric,
+                exclude_reason: excludeReason,
+                exclude_label: excludeReason
+                    ? spuWtSourceAuditSpecialLabel(excludeReason === "no_compare_mid" ? "no_metric" : excludeReason)
+                    : ""
+            });
+        }
+
         if (!hasWtMetric) {
+            summary.overall_na += 1;
             summary.non_worktime += 1;
+            overallNaList.push({
+                indicator_id: it.indicator_id,
+                name: it.name || it.indicator_id,
+                department: typeof spuIndicatorDisplayNodesLabel === "function"
+                    ? spuIndicatorDisplayNodesLabel(it)
+                    : String(it.department_id || ""),
+                ui_kind: uiKind || "—",
+                primary_type: primaryType,
+                source_type_top: String(it.source_type || ""),
+                reason: uiKind === "worktime"
+                    ? (primaryType === "timesheet" || primaryType === "staff_directory"
+                        || primaryType === "sales_plan" || primaryType === "kpi"
+                        ? primaryType
+                        : "no_compare_mid")
+                    : (uiKind === "calculated" ? "calculated" : (uiKind === "manual" ? "manual" : (uiKind || "other"))),
+                reason_label: uiKind === "worktime"
+                    ? spuWtSourceAuditSpecialLabel(
+                        (primaryType === "timesheet" || primaryType === "staff_directory"
+                            || primaryType === "sales_plan" || primaryType === "kpi")
+                            ? primaryType
+                            : "no_metric"
+                    )
+                    : (uiKind === "calculated"
+                        ? "Расчётный показатель"
+                        : (uiKind === "manual" ? "Ручной ввод" : "Сравнение overall неприменимо"))
+            });
             return;
         }
-        if (hasLegacy) {
+
+        summary.compare_zone += 1;
+        if (hasLegacyOrdinary) {
             summary.outdated += 1;
             return;
         }
@@ -52899,15 +53199,24 @@ function spuWtSourceAuditBuildReport(weekAnchorIso) {
         summary.limitations.push("Часть расчётов ограничена доступностью метрик/данных в текущей сессии. Отсутствие данных не считается нулём.");
     }
     summary.limitations.push("Совпадение суммы за одну неделю при устаревшем режиме не означает корректность настройки.");
+    summary.limitations.push("Предварительная дата исправления " + proposedFrom + " — только preview, без сохранения.");
+    summary.limitations.push("Спецмеханизмы (табель, численность, Финконтроль, инвентаризация, рейсы, group_total, rollup) не входят в авто-исправление.");
 
     return {
         week_anchor: anchor,
         week_start: weekHint && weekHint.start_date,
         week_end: weekHint && weekHint.end_date,
+        proposed_from: proposedFrom,
         generated_at: (typeof spuOrgNowIso === "function" ? spuOrgNowIso() : new Date().toISOString()),
         integrity_ok: !mutated,
         summary: summary,
-        rows: rows
+        rows: rows,
+        worktime_ui: worktimeUiList,
+        overall_na: overallNaList,
+        formula_wt: formulaWtList,
+        fix_candidates: fixCandidates,
+        review_candidates: reviewCandidates,
+        forbidden: forbiddenList
     };
 }
 
@@ -52933,6 +53242,32 @@ function spuWtSourceAuditRun() {
     if (typeof renderManagement === "function") renderManagement();
 }
 
+function spuWtSourceAuditRenderRowsTable(title, list, cols) {
+    const rows = list || [];
+    let html = '<div style="margin-top:12px"><b>' + escapeHtml(title) + "</b> (" + rows.length + ")</div>";
+    if (!rows.length) {
+        html += '<div class="note">Пусто.</div>';
+        return html;
+    }
+    html += '<div style="margin-top:6px;overflow:auto"><table class="data-table" style="min-width:960px"><thead><tr>';
+    (cols || []).forEach(function (c) {
+        html += "<th>" + escapeHtml(c.label) + "</th>";
+    });
+    html += "</tr></thead><tbody>";
+    rows.forEach(function (r) {
+        html += "<tr>";
+        (cols || []).forEach(function (c) {
+            let v = "";
+            if (typeof c.value === "function") v = c.value(r);
+            else v = r[c.key];
+            html += "<td>" + escapeHtml(v == null ? "" : String(v)) + "</td>";
+        });
+        html += "</tr>";
+    });
+    html += "</tbody></table></div>";
+    return html;
+}
+
 function spuWtSourceAuditRenderPanelHtml() {
     if (!spuWtSourceAuditCanRun()) return "";
     const week = spuWtSourceAuditDefaultWeekIso();
@@ -52946,7 +53281,7 @@ function spuWtSourceAuditRenderPanelHtml() {
         + "</div>";
     const rep = spuWtSourceAuditReport;
     if (!rep) {
-        html += '<div class="note" style="margin-top:8px">Запустите проверку, чтобы увидеть сводку по всем показателям и действующим/последующим версиям источников.</div>';
+        html += '<div class="note" style="margin-top:8px">Запустите проверку, чтобы увидеть сводку по всем показателям, расшифровку «Из Work Time» и предварительные корзины исправления.</div>';
         html += "</div>";
         return html;
     }
@@ -52954,13 +53289,16 @@ function spuWtSourceAuditRenderPanelHtml() {
     html += '<div style="margin-top:10px"><b>Сводка</b>'
         + " · неделя якоря: " + escapeHtml(rep.week_anchor || "—")
         + (rep.week_start ? (" · UI-неделя: " + escapeHtml(String(rep.week_start)) + "–" + escapeHtml(String(rep.week_end || ""))) : "")
+        + " · proposed_from: " + escapeHtml(rep.proposed_from || spuWtSourceAuditProposedFromIso())
         + "</div>";
     html += '<ul style="margin:6px 0 8px 18px">'
         + "<li>Проверено показателей: <b>" + Number(s.checked || 0) + "</b></li>"
+        + "<li>UI «Из Work Time»: <b>" + Number(s.ui_worktime || 0) + "</b></li>"
+        + "<li>В зоне сравнения mid (worktime_metric + id): <b>" + Number(s.compare_zone || 0) + "</b></li>"
         + "<li>С metric_overall: <b>" + Number(s.overall || 0) + "</b></li>"
-        + "<li>С устаревшими источниками: <b>" + Number(s.outdated || 0) + "</b></li>"
+        + "<li>С устаревшими обычными источниками: <b>" + Number(s.outdated || 0) + "</b></li>"
         + "<li>Требуют отдельного рассмотрения: <b>" + Number(s.review || 0) + "</b></li>"
-        + "<li>Не WorkTime-метрика (не в зоне сравнения): <b>" + Number(s.non_worktime || 0) + "</b></li>"
+        + "<li>Сравнение overall неприменимо: <b>" + Number(s.overall_na != null ? s.overall_na : s.non_worktime || 0) + "</b></li>"
         + "<li>Целостность данных: <b>" + (rep.integrity_ok ? "без изменений" : "НАРУШЕНА") + "</b></li>"
         + "</ul>";
     if (s.limitations && s.limitations.length) {
@@ -52970,50 +53308,127 @@ function spuWtSourceAuditRenderPanelHtml() {
         });
         html += "</div>";
     }
+
+    html += spuWtSourceAuditRenderRowsTable(
+        "Расшифровка показателей UI «Из Work Time»",
+        rep.worktime_ui || [],
+        [
+            { label: "Показатель", key: "name" },
+            { label: "ID", key: "indicator_id" },
+            { label: "Департамент", key: "department" },
+            { label: "Тип источника", key: "primary_type" },
+            { label: "В сравнении mid", value: function (r) { return r.in_compare_zone ? "да" : "нет"; } },
+            { label: "Почему вне сравнения", value: function (r) { return r.in_compare_zone ? "—" : (r.exclude_label || r.exclude_reason || ""); } }
+        ]
+    );
+
+    html += spuWtSourceAuditRenderRowsTable(
+        "Сравнение overall неприменимо (спец. источники / ручные / расчётные без mid)",
+        rep.overall_na || [],
+        [
+            { label: "Показатель", key: "name" },
+            { label: "ID", key: "indicator_id" },
+            { label: "UI-тип", key: "ui_kind" },
+            { label: "Тип источника", key: "primary_type" },
+            { label: "Причина", key: "reason_label" }
+        ]
+    );
+
+    html += spuWtSourceAuditRenderRowsTable(
+        "Обычные метрики внутри расчётных формул (информационно, без двойного учёта)",
+        rep.formula_wt || [],
+        [
+            { label: "Расчётный показатель", key: "name" },
+            { label: "ID", key: "indicator_id" },
+            { label: "Метрика", value: function (r) { return (r.metric_name || "") + " (" + (r.metric_id || "") + ")"; } },
+            { label: "Режим", key: "mode_label" },
+            { label: "Класс", key: "special_label" }
+        ]
+    );
+
+    html += spuWtSourceAuditRenderRowsTable(
+        "Можно исправить → metric_overall (preview, дата " + (rep.proposed_from || "2026-11-19") + ", без сохранения)",
+        rep.fix_candidates || [],
+        [
+            { label: "Показатель", key: "name" },
+            { label: "ID", key: "indicator_id" },
+            { label: "Метрика", value: function (r) { return (r.metric_name || "") + " (" + (r.metric_id || "") + ")"; } },
+            { label: "Версия", value: function (r) { return (r.version_kind || "") + " · " + (r.version_label || ""); } },
+            { label: "Сейчас", key: "mode_label" },
+            { label: "Текущий результат", value: function (r) { return spuWtSourceAuditFormatNum(r.current_value); } },
+            { label: "Предлагаемый (overall)", value: function (r) { return spuWtSourceAuditFormatNum(r.proposed_value); } },
+            { label: "Δ", value: function (r) { return r.delta == null ? "—" : spuWtSourceAuditFormatNum(r.delta); } },
+            { label: "proposed_from", key: "proposed_from" }
+        ]
+    );
+
+    html += spuWtSourceAuditRenderRowsTable(
+        "Требуется отдельное согласование",
+        rep.review_candidates || [],
+        [
+            { label: "Показатель", key: "name" },
+            { label: "ID", key: "indicator_id" },
+            { label: "Метрика", value: function (r) { return (r.metric_name || "") + " (" + (r.metric_id || "") + ")"; } },
+            { label: "Режим", key: "mode_label" },
+            { label: "Причина", value: function (r) { return r.special_label || r.row_kind || ""; } },
+            { label: "Текущий", value: function (r) { return spuWtSourceAuditFormatNum(r.current_value); } },
+            { label: "overall", value: function (r) { return spuWtSourceAuditFormatNum(r.overall_value); } }
+        ]
+    );
+
+    html += spuWtSourceAuditRenderRowsTable(
+        "Специальный источник — не изменять",
+        rep.forbidden || [],
+        [
+            { label: "Показатель", key: "name" },
+            { label: "ID", key: "indicator_id" },
+            { label: "Метрика / тип", value: function (r) { return (r.metric_name || r.special || "") + (r.metric_id ? (" (" + r.metric_id + ")") : ""); } },
+            { label: "Защита", key: "special_label" },
+            { label: "Режим", key: "mode_label" }
+        ]
+    );
+
     const problemRows = (rep.rows || []).filter(function (r) {
         return r && r.row_kind !== "ok_overall";
     });
-    if (!problemRows.length) {
-        html += '<div class="note" style="margin-top:8px">Проблемных строк по действующим/последующим версиям не найдено.</div>';
-        html += "</div>";
-        return html;
-    }
-    html += '<div style="margin-top:10px;overflow:auto"><table class="data-table" style="min-width:1100px">'
-        + "<thead><tr>"
-        + "<th>Показатель</th><th>ID</th><th>Департамент</th><th>Метрика</th>"
-        + "<th>Версия</th><th>Период факта</th><th>Режим</th>"
-        + "<th>Текущий</th><th>metric_overall</th><th>Δ</th><th>Отметка</th>"
-        + "</tr></thead><tbody>";
-    problemRows.forEach(function (r) {
-        const marks = [];
-        if (r.needs_fix) marks.push("нужно исправление");
-        if (r.multi_source) marks.push("несколько источников");
-        if (r.builtin) marks.push("встроенный");
-        if (r.row_kind === "group_total_review") marks.push("групповой");
-        if (r.version_kind === "later") marks.push("последующая версия");
-        if (r.delta_status === "no_data" || r.delta_status === "overall_no_data" || r.delta_status === "current_no_data") {
-            marks.push("нет данных");
-        } else if (r.delta_status === "equal" && r.needs_fix) {
-            marks.push("суммы совпали, режим устарел");
-        } else if (r.delta_status === "gap") {
-            marks.push("неполный итог");
-        }
-        if (r.current_value === 0 && r.current_status === "ok") marks.push("ноль");
-        html += "<tr>"
-            + "<td>" + escapeHtml(r.name || "") + "</td>"
-            + "<td>" + escapeHtml(r.indicator_id || "") + "</td>"
-            + "<td>" + escapeHtml(r.department || "") + "</td>"
-            + "<td>" + escapeHtml((r.metric_name || "") + " (" + (r.metric_id || "") + ")") + "</td>"
-            + "<td>" + escapeHtml((r.version_kind === "later" ? "later · " : "active · ") + (r.version_label || "")) + "</td>"
-            + "<td>" + escapeHtml(r.fact_period || "") + "</td>"
-            + "<td>" + escapeHtml(r.mode_label || r.mode || "") + "</td>"
-            + "<td>" + escapeHtml(spuWtSourceAuditFormatNum(r.current_value)) + "</td>"
-            + "<td>" + escapeHtml(spuWtSourceAuditFormatNum(r.overall_value)) + "</td>"
-            + "<td>" + escapeHtml(r.delta == null ? "—" : spuWtSourceAuditFormatNum(r.delta)) + "</td>"
-            + "<td>" + escapeHtml(marks.join("; ") || r.row_kind) + "</td>"
-            + "</tr>";
-    });
-    html += "</tbody></table></div></div>";
+    html += spuWtSourceAuditRenderRowsTable(
+        "Все отклонения (active + later)",
+        problemRows,
+        [
+            { label: "Показатель", key: "name" },
+            { label: "ID", key: "indicator_id" },
+            { label: "Метрика", value: function (r) { return (r.metric_name || "") + " (" + (r.metric_id || "") + ")"; } },
+            { label: "Версия", value: function (r) {
+                return (r.version_kind === "later" ? "later · " : "active · ") + (r.version_label || "");
+            } },
+            { label: "Период факта", key: "fact_period" },
+            { label: "Режим", key: "mode_label" },
+            { label: "Текущий", value: function (r) { return spuWtSourceAuditFormatNum(r.current_value); } },
+            { label: "overall", value: function (r) { return spuWtSourceAuditFormatNum(r.overall_value); } },
+            { label: "Δ", value: function (r) { return r.delta == null ? "—" : spuWtSourceAuditFormatNum(r.delta); } },
+            { label: "Отметка", value: function (r) {
+                const marks = [];
+                if (r.needs_fix) marks.push("нужно исправление");
+                if (r.bucket === "fix") marks.push("корзина: можно");
+                if (r.bucket === "review") marks.push("корзина: согласование");
+                if (r.bucket === "forbidden") marks.push("корзина: не изменять");
+                if (r.multi_source) marks.push("несколько источников");
+                if (r.builtin) marks.push("встроенный");
+                if (r.special_label) marks.push(r.special_label);
+                if (r.from_toplevel) marks.push("top-level legacy");
+                if (r.version_kind === "later") marks.push("последующая версия");
+                if (r.delta_status === "gap") marks.push("неполный итог");
+                if (r.delta_status === "equal" && r.needs_fix) marks.push("суммы совпали, режим устарел");
+                if (r.delta_status === "no_data" || r.delta_status === "overall_no_data" || r.delta_status === "current_no_data") {
+                    marks.push("нет данных");
+                }
+                if (r.current_value === 0 && r.current_status === "ok") marks.push("ноль");
+                return marks.join("; ") || r.row_kind || "";
+            } }
+        ]
+    );
+
+    html += "</div>";
     return html;
 }
 
