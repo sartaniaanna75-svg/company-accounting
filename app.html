@@ -46043,6 +46043,15 @@ function spuReadFormulaIndOperand(selfIt, tok, stack, asPlanDefault) {
 
 function setSpuStructureTab(tab) {
     if (tab === "metrics") tab = "sources";
+    if (tab === "source_audit") {
+        if (typeof spuWtSourceAuditCanRun !== "function" || !spuWtSourceAuditCanRun()) {
+            toast("Проверка источников СПУ доступна администратору с правом структуры/показателей.", "error");
+            return;
+        }
+        spuStructureTab = "source_audit";
+        renderManagement();
+        return;
+    }
     spuStructureTab = (tab === "sources" || tab === "indicators") ? tab : "departments";
     renderManagement();
 }
@@ -53456,7 +53465,6 @@ function renderSpuIndicatorsConstructorHtml() {
     let html = '<p class="spu-ind-note">Здесь только <b>показатели СПУ</b> (собственный ID). Справочник метрик Work Time сюда не выводится — кассиры, водители, склад и т.д. не появляются автоматически.</p>';
     if (canEdit) {
         html += '<div class="toolbar"><button type="button" class="btn btn-primary" onclick="openSpuOrgIndicatorForm(\'\')">+ Добавить показатель СПУ</button></div>';
-        html += spuWtSourceAuditRenderPanelHtml();
     }
     html += '<div class="metrics-tabs" style="margin:8px 0;flex-wrap:wrap">'
         + '<button type="button" class="metrics-tab' + (tab === "all" ? " active" : "") + '" onclick="setSpuIndListTab(\'all\')">Все показатели СПУ (' + allLive.length + ")</button>"
@@ -53549,18 +53557,37 @@ function spuSourceShortLabel(s) {
     return t;
 }
 
+/** Вкладка диагностики источников — без автозапуска; дата/отчёт сессии в UI-state. */
+function renderSpuSourceAuditTabHtml() {
+    if (typeof spuWtSourceAuditCanRun !== "function" || !spuWtSourceAuditCanRun()) {
+        return '<div class="note">Проверка источников СПУ доступна администратору с правом структуры/показателей.</div>';
+    }
+    let html = '<p class="spu-ind-note">Диагностика источников WorkTime для показателей СПУ. READ ONLY: настройки и факты не изменяет. Запуск только по кнопке.</p>';
+    html += spuWtSourceAuditRenderPanelHtml();
+    return html;
+}
+
 function renderSpuStructureHtml() {
     try { ensureManagement(); } catch (err) { console.error(err); }
     const canEdit = canEditSpuStructure();
-    const tab = spuStructureTab === "metrics" ? "sources" : (spuStructureTab || "departments");
+    const canAudit = typeof spuWtSourceAuditCanRun === "function" && spuWtSourceAuditCanRun();
+    let tab = spuStructureTab === "metrics" ? "sources" : (spuStructureTab || "departments");
+    if (tab === "source_audit" && !canAudit) {
+        tab = "indicators";
+        spuStructureTab = "indicators";
+    }
     let html = '<p class="spu-ind-note">Конструктор СПУ: департаменты, каталог источников и отдельный справочник «Показатели СПУ». Метрики Work Time не являются показателями СПУ.</p>';
     html += '<div class="metrics-tabs" style="margin:8px 0 14px">'
         + '<button type="button" class="metrics-tab' + (tab === "departments" ? " active" : "") + '" onclick="setSpuStructureTab(\'departments\')">Департаменты</button>'
         + '<button type="button" class="metrics-tab' + (tab === "sources" ? " active" : "") + '" onclick="setSpuStructureTab(\'sources\')">Источники (справочник)</button>'
-        + '<button type="button" class="metrics-tab' + (tab === "indicators" ? " active" : "") + '" onclick="setSpuStructureTab(\'indicators\')">Показатели СПУ</button>'
-        + "</div>";
+        + '<button type="button" class="metrics-tab' + (tab === "indicators" ? " active" : "") + '" onclick="setSpuStructureTab(\'indicators\')">Показатели СПУ</button>';
+    if (canAudit) {
+        html += '<button type="button" class="metrics-tab' + (tab === "source_audit" ? " active" : "") + '" onclick="setSpuStructureTab(\'source_audit\')">Проверка источников СПУ</button>';
+    }
+    html += "</div>";
     if (tab === "sources") return html + renderSpuSourcesCatalogHtml();
     if (tab === "indicators") return html + renderSpuIndicatorsConstructorHtml();
+    if (tab === "source_audit") return html + renderSpuSourceAuditTabHtml();
     if (canEdit) {
         html += '<div class="toolbar"><button type="button" class="btn btn-primary" onclick="openSpuOrgNodeForm()">+ Добавить департамент</button></div>';
     } else {

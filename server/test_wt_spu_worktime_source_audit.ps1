@@ -24,7 +24,25 @@ Ok ($app.Contains('overall_na')) "renamed overall-na key in report"
 Ok ($app.Contains('reason_label')) "overall-na reason labels"
 Ok ($app.Contains('spuWtSourceAuditRun()')) "audit button onclick"
 Ok ($app.Contains('id="spuWtAuditWeek"')) "audit week input"
-Ok ($app.Contains('spuWtSourceAuditRenderPanelHtml()')) "panel wired into indicators constructor"
+Ok ($app.Contains('function renderSpuSourceAuditTabHtml')) "audit tab renderer"
+Ok ($app.Contains('source_audit')) "source_audit token present"
+$indCtorIdx = $app.IndexOf('function renderSpuIndicatorsConstructorHtml')
+Ok ($indCtorIdx -ge 0) "indicators constructor present"
+$indCtorEnd = $app.IndexOf('function spuSourceShortLabel', $indCtorIdx)
+if ($indCtorEnd -lt 0) { $indCtorEnd = $app.IndexOf('function renderSpuSourceAuditTabHtml', $indCtorIdx) }
+if ($indCtorEnd -lt 0) { $indCtorEnd = [Math]::Min($app.Length, $indCtorIdx + 12000) }
+$indCtorSlice = $app.Substring($indCtorIdx, $indCtorEnd - $indCtorIdx)
+Ok ($indCtorSlice -notmatch 'spuWtSourceAuditRenderPanelHtml') "indicators tab has no audit panel"
+$structIdx = $app.IndexOf('function renderSpuStructureHtml')
+Ok ($structIdx -ge 0) "structure html present"
+$structSlice = $app.Substring($structIdx, [Math]::Min(3500, $app.Length - $structIdx))
+Ok ($structSlice.Contains('renderSpuSourceAuditTabHtml')) "structure routes to audit tab"
+Ok ($structSlice.Contains('source_audit')) "4th tab source_audit in structure"
+Ok ($structSlice.Contains('spuWtSourceAuditCanRun')) "audit tab gated by canRun"
+$setTabIdx = $app.IndexOf('function setSpuStructureTab')
+$setTabSlice = $app.Substring($setTabIdx, [Math]::Min(900, $app.Length - $setTabIdx))
+Ok ($setTabSlice.Contains('source_audit')) "setSpuStructureTab allows source_audit"
+Ok ($setTabSlice.Contains('spuWtSourceAuditCanRun')) "setSpuStructureTab guards audit rights"
 Ok ($app.Contains('spuWtSourceAuditFakeFromSource')) "overall via isolated copy helper"
 $buildIdx = $app.IndexOf('function spuWtSourceAuditBuildReport')
 $runIdx = $app.IndexOf('function spuWtSourceAuditRun')
