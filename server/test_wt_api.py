@@ -15302,11 +15302,13 @@ class WtSpuWorktimeOverallProjectionTests(unittest.TestCase):
         self.assertIn("spuWorktimeOverallByDay", src)
         self.assertIn("headcountFte", src)
         self.assertIn("finishOverall(", src)
-        hc_fn = src[
-            src.find("function mgmtTimesheetHeadcountEquivalent(")
-            : src.find("function mgmtTimesheetFact(")
+        hc_live = src[
+            src.find("function mgmtTimesheetHeadcountEquivalentLive(")
+            : src.find("function mgmtTimesheetHeadcountEquivalent(")
         ]
-        self.assertIn("spuWorktimeHeadcountFte(", hc_fn)
+        self.assertIn("spuWorktimeHeadcountFte(", hc_live)
+        self.assertIn("function mgmtTimesheetHeadcountEquivalent(", src)
+        self.assertIn("spuHeadcountFacts", src)
         api = Path(__file__).resolve().parent.joinpath("wt_api.py").read_text(encoding="utf-8")
         self.assertIn("def spu_worktime_overall_by_day(", api)
         self.assertIn("user_can_receive_spu_read_model", api)
@@ -15608,8 +15610,16 @@ class WtSpuHeadcountDisplayNameMarkerTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         src = (root / "app.html").read_text(encoding="utf-8")
         self.assertIn("function mgmtTimesheetHeadcountEquivalent(", src)
+        self.assertIn("function mgmtTimesheetHeadcountEquivalentLive(", src)
         self.assertIn("function mgmtTimesheetEmployeeFteShare(", src)
         self.assertIn("mgmtTimesheetIsScheduleWeekend(", src)
+        self.assertIn("SPU_HEADCOUNT_FTE_ALGO", src)
+        self.assertIn("territory_headcount", src)
+        live = src[
+            src.find("function mgmtTimesheetHeadcountEquivalentLive(")
+            : src.find("function mgmtTimesheetHeadcountEquivalent(")
+        ]
+        self.assertNotIn("Math.round(", live)
         fact = src[
             src.find("function mgmtTimesheetFact(")
             : src.find("function mgmtStaffDirectoryFact(")

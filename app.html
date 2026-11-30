@@ -48270,7 +48270,23 @@ function mgmtReadSourceFact(src, parent, stack) {
         const days = typeof mgmtFactDaysForIndicator === "function"
             ? mgmtFactDaysForIndicator(parent)
             : mgmtDaysInPeriod();
-        return { value: mgmtTimesheetFact(src.source_department_id || (parent && parent.department_id), src.source_timesheet_agg, days), status: "auto" };
+        /* Явное "" = вся компания; нельзя `|| parent.department_id`. */
+        const dept = src.source_department_id != null
+            ? src.source_department_id
+            : (parent && parent.department_id);
+        const agg = src.source_timesheet_agg;
+        if (agg === "headcount") {
+            const val = mgmtTimesheetFact(dept, agg, days);
+            if (val == null) {
+                const bounds = mgmtSpuHeadcountWeekBounds(days);
+                if (bounds.end && mgmtSpuHeadcountWeekIsClosed(bounds.end)) {
+                    return { value: null, status: "unfrozen" };
+                }
+                return { value: null, status: "missing" };
+            }
+            return { value: val, status: "auto" };
+        }
+        return { value: mgmtTimesheetFact(dept, agg, days), status: "auto" };
     }
     if (src.source_type === "staff_directory") {
         const dept = spuResolveStaffDirectoryDeptCode(
@@ -50854,9 +50870,12 @@ function renderSpuIndSourcesBox() {
             }).join("")
             + "</select></div>";
         if (type === "timesheet") {
-            html += '<div class="form-group"><label>Подразделение</label><select class="spu-src-dept"><option value="">Все</option>';
+            const tsDept = (s.source_department_id == null ? "" : String(s.source_department_id));
+            html += '<div class="form-group"><label>Подразделение</label><select class="spu-src-dept">'
+                + '<option value=""' + (tsDept === "" ? " selected" : "") + ">Все</option>"
+                + '<option value="territory"' + (tsDept === "territory" ? " selected" : "") + ">Территория</option>";
             DEPT_DEFAULTS.forEach(function (d) {
-                html += '<option value="' + escapeAttribute(d.code) + '"' + (s.source_department_id === d.code ? " selected" : "") + ">"
+                html += '<option value="' + escapeAttribute(d.code) + '"' + (tsDept === d.code ? " selected" : "") + ">"
                     + escapeHtml(d.name) + "</option>";
             });
             html += "</select></div>";
@@ -50865,6 +50884,7 @@ function renderSpuIndSourcesBox() {
                 html += '<option value="' + p[0] + '"' + (s.source_timesheet_agg === p[0] ? " selected" : "") + ">" + escapeHtml(p[1]) + "</option>";
             });
             html += "</select></div>";
+            html += '<div class="note">«Территория» = офис + склад + логистика (дедуп), без магазина. Численность (FTE) — фактически отработанная доля по индивидуальному графику.</div>';
         } else if (type === "staff_directory") {
             const scopeSel = (s.source_department_id == null ? "" : String(s.source_department_id));
             html += '<div class="form-group"><label>Область подсчёта</label><select class="spu-src-dept">'
@@ -53643,6 +53663,8 @@ function ensureManagement() {
     if (!Array.isArray(root.indicators)) root.indicators = [];
     if (!root.plans || typeof root.plans !== "object") root.plans = {};
     if (!root.manualFacts || typeof root.manualFacts !== "object") root.manualFacts = {};
+    /* Автофиксация FTE-численности СПУ (не смешивать с manualFacts). */
+    if (!root.spuHeadcountFacts || typeof root.spuHeadcountFacts !== "object") root.spuHeadcountFacts = {};
     if (!Array.isArray(root.tasks)) root.tasks = [];
     if (!Array.isArray(root.meetings)) root.meetings = [];
     if (!Array.isArray(root.events)) root.events = [];
@@ -54008,9 +54030,10 @@ function spuFindCatalogMetric(dept, hints, fallbackId) {
     }
 }
 
-/** Канонические подписи пяти timesheet-headcount (только name; source/формулы не трогать). */
+/** Канонические подписи timesheet-headcount (только name; source/формулы не трогать). */
 const SPU_HEADCOUNT_DISPLAY_NAMES = {
     co_headcount: "Количество сотрудников — Компания",
+    territory_headcount: "Количество сотрудников — Территория",
     shop_headcount: "Количество сотрудников — Магазин Володарского",
     office_headcount: "Количество сотрудников — Территория / Офис",
     warehouse_headcount: "Количество сотрудников — Территория / Склад",
@@ -54145,6 +54168,7 @@ function ensureSpuDefaultIndicators() {
         { spu_code: "co_cogs", name: "Себестоимость", department_id: "", source_type: "manual", source_future: "one_c", unit: "money", group: "finance", show_on_dashboard: false, sort_order: 30 },
         { spu_code: "co_rent", name: "Рентабельность", department_id: "", source_type: "calculated", calc_op: "percent", calc_left_code: "co_margin", calc_right_code: "co_revenue", unit: "percent", group: "finance", show_on_dashboard: true, sort_order: 40 },
         { spu_code: "co_headcount", name: SPU_HEADCOUNT_DISPLAY_NAMES.co_headcount, department_id: "", source_type: "timesheet", source_timesheet_agg: "headcount", unit: "people", aggregation_type: "count", show_on_dashboard: true, sort_order: 50 },
+        { spu_code: "territory_headcount", name: SPU_HEADCOUNT_DISPLAY_NAMES.territory_headcount, department_id: "territory", source_type: "timesheet", source_timesheet_agg: "headcount", unit: "people", aggregation_type: "count", show_on_dashboard: true, sort_order: 55 },
         { spu_code: "co_margin_emp", name: "Прибыль/маржа на сотрудника", department_id: "", source_type: "calculated", calc_op: "ratio", calc_left_code: "co_margin", calc_right_code: "co_headcount", unit: "money", group: "finance", show_on_dashboard: true, sort_order: 60 },
         { spu_code: "co_plan_pct", name: "Выполнение плана", department_id: "", source_type: "sales_plan", source_sales_plan_view: "all", source_sales_plan_field: "rate", unit: "percent", show_on_dashboard: true, sort_order: 70 },
         { spu_code: "co_days", name: SPU_DAYS_DISPLAY_NAMES.co_days, department_id: "", source_type: "timesheet", source_timesheet_agg: "days", unit: "days", show_on_dashboard: false, sort_order: 80 }
@@ -54542,6 +54566,7 @@ function mgmtFmtRu(iso) {
 
 function mgmtDeptName(code) {
     if (!code) return "Компания";
+    if (String(code) === "territory") return "Территория";
     const d = DEPT_DEFAULTS.find(function (x) { return x.code === code; });
     return (d && d.name) || code;
 }
@@ -55032,18 +55057,19 @@ function mgmtTimesheetDayWeekday(d) {
 }
 
 /**
- * Выходной по графику: не в знаменателе FTE.
- * — статус «В»;
- * — для Территории (office/warehouse/drivers) — воскресенье.
- * Магазин: только индивидуальные «В» (магазин без общих выходных).
+ * Выходной по индивидуальному графику (не в знаменателе FTE).
+ * Источник графика в программе: отметки «В» в табеле + для Территории воскресенье
+ * всегда выходной (доп. явка в вс не увеличивает численность и не расширяет норматив).
+ * Магазин: только «В» (без общего воскресенья).
+ * Отдельного хранилища графика вне табеля нет — это существующий механизм.
  */
 function mgmtTimesheetIsScheduleWeekend(deptCode, dayInfo, status) {
     const st = String(status || "");
-    if (st === "В") return true;
     if (typeof isTerritoryCode === "function" && isTerritoryCode(deptCode)
         && mgmtTimesheetDayWeekday(dayInfo) === 0) {
         return true;
     }
+    if (st === "В") return true;
     return false;
 }
 
@@ -55058,28 +55084,41 @@ function mgmtTimesheetIsStaffMark(status) {
     return st === "Я" || st === "О" || st === "ОТ" || st === "Б" || st === "Л" || st === "П";
 }
 
+/** Версия алгоритма FTE СПУ (пишется в автофиксацию). */
+const SPU_HEADCOUNT_FTE_ALGO = "fte_share_v2_2026_11";
+
 /**
- * Доля сотрудника за неделю: отработанные рабочие дни / рабочие дни по графику.
- * null — нет рабочих дней в знаменателе (только выходные / после увольнения).
+ * Доля сотрудника за неделю: отработанные предусмотренные дни / норматив полной недели.
+ * Знаменатель — полная индивидуальная неделя (увольнение/приём знаменатель не режут).
+ * Числитель — только Я/О в предусмотренные дни до fired_on (часы не важны; доп. выход в выходной не считается).
+ * Максимум 1. null — нет рабочих дней в графике недели.
  */
 function mgmtTimesheetEmployeeFteShare(w, employeeId, deptCode, days) {
     const list = Array.isArray(days) ? days : [];
-    const fo = typeof employeeFiredOnIso === "function"
-        ? employeeFiredOnIso(typeof getEmployee === "function" ? getEmployee(employeeId) : null)
-        : "";
+    let fo = "";
+    if (w && Array.isArray(w.employees)) {
+        for (let i = 0; i < w.employees.length; i++) {
+            const e = w.employees[i];
+            if (e && e.id === employeeId) {
+                fo = typeof employeeFiredOnIso === "function" ? employeeFiredOnIso(e) : String(e.fired_on || "").slice(0, 10);
+                break;
+            }
+        }
+    }
     let sched = 0;
     let worked = 0;
     list.forEach(function (d) {
         const iso = d && d.iso ? String(d.iso).slice(0, 10) : "";
-        if (fo && iso && iso >= fo) return;
         const rec = peekTimesheetDay(w, employeeId, d.day, d.month);
         const st = rec.status || "";
         if (mgmtTimesheetIsScheduleWeekend(deptCode, d, st)) return;
         sched += 1;
+        if (fo && iso && iso >= fo) return;
         if (mgmtTimesheetIsWorkedStatus(st)) worked += 1;
     });
     if (sched <= 0) return null;
-    return worked / sched;
+    const share = worked / sched;
+    return share > 1 ? 1 : share;
 }
 
 function mgmtTimesheetEmployeeHasStaffMarks(w, employeeId, days) {
@@ -55092,17 +55131,67 @@ function mgmtTimesheetEmployeeHasStaffMarks(w, employeeId, days) {
     return false;
 }
 
+/** Коды workspace для области headcount СПУ (дедуп на уровне области). */
+function mgmtSpuHeadcountDeptCodes(deptCode) {
+    const raw = deptCode == null ? "" : String(deptCode);
+    if (raw === "territory") {
+        return (typeof TERRITORY_DEPT_CODES !== "undefined"
+            ? TERRITORY_DEPT_CODES.slice()
+            : ["office", "warehouse", "drivers"]);
+    }
+    if (raw) return [raw];
+    return ((typeof DEPT_DEFAULTS !== "undefined" ? DEPT_DEFAULTS : []).map(function (d) {
+        return d && d.code;
+    }).filter(Boolean));
+}
+
+function mgmtSpuHeadcountScopeKey(deptCode) {
+    const raw = deptCode == null ? "" : String(deptCode);
+    if (raw === "territory") return "territory";
+    return raw;
+}
+
+function mgmtSpuHeadcountWeekBounds(days) {
+    const list = Array.isArray(days) ? days : [];
+    const start = list.length && list[0].iso ? String(list[0].iso).slice(0, 10) : "";
+    const end = list.length && list[list.length - 1].iso
+        ? String(list[list.length - 1].iso).slice(0, 10)
+        : "";
+    return { start: start, end: end, period_key: start ? ("week:" + start) : "" };
+}
+
+/** Закрыта ли отчётная неделя (конец среды < сегодня). */
+function mgmtSpuHeadcountWeekIsClosed(weekEndIso) {
+    const end = String(weekEndIso || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) return false;
+    const today = typeof todayIsoDate === "function" ? String(todayIsoDate()).slice(0, 10) : "";
+    return !!(today && end < today);
+}
+
+function ensureSpuHeadcountFactsRoot() {
+    if (!appData || !appData.management || typeof appData.management !== "object") return null;
+    if (!appData.management.spuHeadcountFacts || typeof appData.management.spuHeadcountFacts !== "object") {
+        return null;
+    }
+    return appData.management.spuHeadcountFacts;
+}
+
+/** Чтение зафиксированной численности (final). Без записи. */
+function mgmtSpuHeadcountFrozenRecord(scopeKey, periodKey) {
+    const root = ensureSpuHeadcountFactsRoot();
+    if (!root || !periodKey) return null;
+    const week = root[periodKey];
+    if (!week || typeof week !== "object") return null;
+    const rec = week[scopeKey == null ? "" : String(scopeKey)];
+    return rec && typeof rec === "object" ? rec : null;
+}
+
 /**
- * Эквивалентная численность (FTE) за дни отчётной недели СПУ.
- * Округление только итога: Math.round(sum).
- * Аутсорсинг Территории без табельных отметок → 1; без двойного учёта.
+ * Live-сумма FTE по области (без round, без чтения freeze).
+ * Аутсорсинг любого подразделения: 1 при действии на конец среды, табель не нужен.
  */
-function mgmtTimesheetHeadcountEquivalent(deptCode, days) {
-    const codes = deptCode
-        ? [String(deptCode)]
-        : ((typeof DEPT_DEFAULTS !== "undefined" ? DEPT_DEFAULTS : []).map(function (d) {
-            return d && d.code;
-        }).filter(Boolean));
+function mgmtTimesheetHeadcountEquivalentLive(deptCode, days) {
+    const codes = mgmtSpuHeadcountDeptCodes(deptCode);
     const list = Array.isArray(days) ? days : [];
     const weekEndIso = list.length && list[list.length - 1].iso
         ? String(list[list.length - 1].iso).slice(0, 10)
@@ -55111,48 +55200,84 @@ function mgmtTimesheetHeadcountEquivalent(deptCode, days) {
     codes.forEach(function (code) {
         if (typeof findWorkspaceByCode !== "function" || !findWorkspaceByCode(code)) missing += 1;
     });
-    /* Чужие workspace срезаны на GET — тот же FTE из проекции headcountFte (без сырого табеля). */
     if (missing > 0 && typeof spuWorktimeHeadcountFte === "function" && weekEndIso) {
-        const scopeKey = deptCode ? String(deptCode) : "";
+        const scopeKey = mgmtSpuHeadcountScopeKey(deptCode);
         const proj = spuWorktimeHeadcountFte(scopeKey, weekEndIso);
-        if (proj != null) return Math.round(Number(proj));
-        if (!deptCode && codes.length) {
-            let acc = 0;
-            let any = false;
-            codes.forEach(function (code) {
-                const p = spuWorktimeHeadcountFte(code, weekEndIso);
-                if (p == null) return;
-                acc += Number(p);
-                any = true;
-            });
-            if (any) return Math.round(acc);
-        }
+        if (proj != null && Number.isFinite(Number(proj))) return Number(proj);
     }
     const seen = {};
     let sum = 0;
     codes.forEach(function (code) {
         const w = typeof findWorkspaceByCode === "function" ? findWorkspaceByCode(code) : null;
         if (!w) return;
-        const territory = typeof isTerritoryCode === "function" && isTerritoryCode(code);
         (w.employees || []).forEach(function (e) {
             if (!e || !e.id || seen[e.id] || e.id === SHOP_SELF_CHECKOUT_ID) return;
             seen[e.id] = true;
             const outsrc = typeof isOutsourcingEmployee === "function" && isOutsourcingEmployee(e);
-            const hasMarks = mgmtTimesheetEmployeeHasStaffMarks(w, e.id, list);
-            /* Аутсорсинг Территории без явок/отсутствий: 1, только если действующий на конец среды. */
-            if (outsrc && territory && !hasMarks) {
+            if (outsrc) {
                 const activeOut = typeof employeeCountsInStaffDirectoryOnDate === "function"
                     ? employeeCountsInStaffDirectoryOnDate(e, weekEndIso)
                     : (typeof isWorking === "function" ? isWorking(e) : true);
                 if (activeOut) sum += 1;
                 return;
             }
-            /* Штатные / с табелем: доля по дням до fired_on (увольнение режет дни, не обнуляет неделю целиком). */
             const share = mgmtTimesheetEmployeeFteShare(w, e.id, code, list);
             if (share != null) sum += share;
         });
     });
-    return Math.round(sum);
+    return sum;
+}
+
+/**
+ * Эквивалентная численность (FTE) за дни отчётной недели СПУ.
+ * Без Math.round. Закрытая неделя с final — из spuHeadcountFacts.
+ * Закрытая без final — null. Открытая — live (предварительный факт).
+ */
+function mgmtTimesheetHeadcountEquivalent(deptCode, days) {
+    const bounds = mgmtSpuHeadcountWeekBounds(days);
+    const scopeKey = mgmtSpuHeadcountScopeKey(deptCode);
+    if (bounds.end && mgmtSpuHeadcountWeekIsClosed(bounds.end) && bounds.period_key) {
+        const frozen = mgmtSpuHeadcountFrozenRecord(scopeKey, bounds.period_key);
+        if (frozen && (frozen.status === "final" || frozen.status === "corrected")
+            && frozen.value != null && Number.isFinite(Number(frozen.value))) {
+            return Number(frozen.value);
+        }
+        return null;
+    }
+    return mgmtTimesheetHeadcountEquivalentLive(deptCode, days);
+}
+
+/**
+ * Полнота табеля для автофиксации: у каждого не-аутсорс сотрудника
+ * на каждый предусмотренный графиком рабочий день есть отметка Я/О/ОТ/Б/Л/П.
+ * Аутсорс не блокирует. Пустой день ≠ отсутствие данных как 0.
+ */
+function mgmtSpuHeadcountTimesheetComplete(deptCode, days) {
+    const codes = mgmtSpuHeadcountDeptCodes(deptCode);
+    const list = Array.isArray(days) ? days : [];
+    const seen = {};
+    let ok = true;
+    codes.forEach(function (code) {
+        if (!ok) return;
+        const w = typeof findWorkspaceByCode === "function" ? findWorkspaceByCode(code) : null;
+        if (!w) return;
+        (w.employees || []).forEach(function (e) {
+            if (!ok || !e || !e.id || seen[e.id] || e.id === SHOP_SELF_CHECKOUT_ID) return;
+            seen[e.id] = true;
+            if (typeof isOutsourcingEmployee === "function" && isOutsourcingEmployee(e)) return;
+            const fo = typeof employeeFiredOnIso === "function" ? employeeFiredOnIso(e) : "";
+            list.forEach(function (d) {
+                if (!ok) return;
+                const iso = d && d.iso ? String(d.iso).slice(0, 10) : "";
+                if (fo && iso && iso >= fo) return;
+                const rec = peekTimesheetDay(w, e.id, d.day, d.month);
+                const st = rec.status || "";
+                if (mgmtTimesheetIsScheduleWeekend(code, d, st)) return;
+                if (!mgmtTimesheetIsStaffMark(st)) ok = false;
+            });
+        });
+    });
+    return ok;
 }
 
 function mgmtTimesheetFact(deptCode, agg, days) {
@@ -55769,8 +55894,8 @@ function spuWorktimeStaffDirectoryCount(deptCode, asOfIso) {
 }
 
 /**
- * FTE-численность из GET-проекции (доля-сумма до Math.round).
- * deptCode "" → ключ "" (все подразделения, как co_headcount).
+ * FTE-численность из GET-проекции (доля-сумма, без округления).
+ * deptCode "" → ключ "" (все подразделения, как co_headcount); "territory" → агрегат Территории.
  */
 function spuWorktimeHeadcountFte(deptCode, weekEndIso) {
     const root = spuWorktimeProjectionRoot();
@@ -58567,7 +58692,20 @@ function mgmtReadIndicator(it, stack) {
     }
     if (type === "manual") return { value: mgmtManualFact(it.indicator_id), status: "manual" };
     if (type === "METRIC") return { value: mgmtMetricFact(it.department_id, it.source_metric_id, it.source_submetric_id, days, it), status: "auto" };
-    if (type === "timesheet") return { value: mgmtTimesheetFact(it.department_id, it.source_timesheet_agg, days), status: "auto" };
+    if (type === "timesheet") {
+        if (it.source_timesheet_agg === "headcount") {
+            const val = mgmtTimesheetFact(it.department_id, it.source_timesheet_agg, days);
+            if (val == null) {
+                const bounds = mgmtSpuHeadcountWeekBounds(days);
+                if (bounds.end && mgmtSpuHeadcountWeekIsClosed(bounds.end)) {
+                    return { value: null, status: "unfrozen" };
+                }
+                return { value: null, status: "missing" };
+            }
+            return { value: val, status: "auto" };
+        }
+        return { value: mgmtTimesheetFact(it.department_id, it.source_timesheet_agg, days), status: "auto" };
+    }
     if (type === "staff_directory") return mgmtReadStaffDirectoryValue(it, it.department_id || "");
     if (type === "worktime_metric") return { value: mgmtMetricFact(it.department_id, it.source_metric_id, it.source_submetric_id, days, it), status: "auto" };
     if (type === "sales_plan") {

@@ -1,0 +1,18 @@
+[Unit]
+Description=WorkTime SPU headcount FTE auto-finalize (oneshot, one week)
+After=network.target postgresql.service worktime-api.service
+# Не запускать из gunicorn. Не связан с GET/SoftSync.
+# Журнал: journalctl -u worktime-spu-headcount-finalize.service -n 100
+
+[Service]
+Type=oneshot
+User=www-data
+WorkingDirectory=/opt/worktime/server
+EnvironmentFile=/etc/worktime.env
+Environment=TZ=Europe/Moscow
+# По умолчанию — только последняя eligible неделя (не все месяцы табеля).
+ExecStart=/opt/worktime/.venv/bin/python /opt/worktime/server/wt_spu_headcount_finalize_job.py --apply
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

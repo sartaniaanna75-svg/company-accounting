@@ -113,7 +113,7 @@ function spuWorktimeHeadcountFte(projRoot, deptCode, weekEndIso) {
 function headcountWithFallback(hasLocalWorkspace, deptCode, weekEnd, projRoot) {
   if (!hasLocalWorkspace) {
     const proj = spuWorktimeHeadcountFte(projRoot, deptCode, weekEnd);
-    if (proj != null) return Math.round(Number(proj));
+    if (proj != null && Number.isFinite(Number(proj))) return Number(proj);
   }
   return null;
 }

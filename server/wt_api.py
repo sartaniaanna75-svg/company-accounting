@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
+from zoneinfo import ZoneInfo
 
 MAX_BODY = 20 * 1024 * 1024
 STATE_ID = 1
@@ -2991,6 +2992,31 @@ def build_created_employee_record(employee_id: str, data: dict, dept_code: str, 
     return rec
 
 
+def _preserve_spu_headcount_facts(current: dict | None, stored: dict) -> dict:
+    """
+    Клиентский PUT не меняет management.spuHeadcountFacts.
+    Всегда оставляем серверный root (в т.ч. при пустом/устаревшем клиенте).
+    Запись фактов — только finalize-job / spu_headcount_correct_fact.
+    """
+    if not isinstance(stored, dict):
+        return stored
+    server_facts = None
+    if isinstance(current, dict):
+        cur_m = current.get("management")
+        if isinstance(cur_m, dict) and isinstance(cur_m.get("spuHeadcountFacts"), dict):
+            server_facts = _clone(cur_m.get("spuHeadcountFacts"))
+    st_m = stored.get("management")
+    if not isinstance(st_m, dict):
+        if server_facts is not None:
+            stored["management"] = {"spuHeadcountFacts": server_facts}
+        return stored
+    if server_facts is not None:
+        st_m["spuHeadcountFacts"] = server_facts
+    else:
+        st_m.pop("spuHeadcountFacts", None)
+    return stored
+
+
 def _merge_admin_payload(current: dict, incoming: dict) -> dict:
     stored = _clone(current)
     for key, val in incoming.items():
@@ -3108,6 +3134,7 @@ def _merge_admin_payload(current: dict, incoming: dict) -> dict:
     # Удаление только по явному employeeRemovals — иначе чужие новые карточки не затираются.
     apply_employee_removals(stored, incoming.get("employeeRemovals"), None)
     stored.pop("employeeRemovals", None)
+    stored = _preserve_spu_headcount_facts(current, stored)
     return hash_pins_in_payload(stored, current)
 
 
@@ -3314,9 +3341,12 @@ def _apply_staff_writes(current: dict, incoming: dict, user: dict) -> dict:
         elif isinstance(incoming_m, dict):
             next_m = _clone(cur_m)
             for mkey, mval in incoming_m.items():
+                if str(mkey) == "spuHeadcountFacts":
+                    continue
                 if _can_write_mgmt_key(user, str(mkey)):
                     next_m[mkey] = _overlay_open(cur_m.get(mkey), mval, allow_sal)
             stored["management"] = next_m
+        stored = _preserve_spu_headcount_facts(current, stored)
     emp_dept = _employee_dept_map(stored)
     for key in (
         "shopMetrics",
@@ -4512,6 +4542,9 @@ def ops_path_allowed(user: dict | None, path: str, payload: dict | None = None) 
     parts = path.split(".")
     top = parts[0]
     if top in WT_OPS_META_KEYS or top.startswith("_"):
+        return False
+    # Историческая FTE-численность — только server-job / spu_headcount_correct_fact.
+    if top == "management" and len(parts) >= 2 and parts[1] == "spuHeadcountFacts":
         return False
     if is_app_admin(user):
         return True
@@ -5776,10 +5809,11 @@ def _spu_js_weekday(day_info: dict[str, Any]) -> int:
 
 
 def _spu_is_schedule_weekend(dept_code: str, day_info: dict[str, Any], status: str) -> bool:
+    """Зеркало mgmtTimesheetIsScheduleWeekend: вс Территории всегда выходной; иначе «В»."""
     st = str(status or "")
-    if st == "В":
-        return True
     if dept_code in TERRITORY_CODES and _spu_js_weekday(day_info) == 0:
+        return True
+    if st == "В":
         return True
     return False
 
@@ -5807,6 +5841,11 @@ def _spu_peek_timesheet_status(ws: dict, emp_id: str, day_info: dict[str, Any]) 
 def _spu_fte_share(
     ws: dict, emp: dict, dept_code: str, day_infos: list[dict[str, Any]]
 ) -> float | None:
+    """
+    Доля FTE: worked/sched, max 1.
+    Знаменатель — полная индивидуальная неделя (fired_on знаменатель не режет).
+    Числитель — Я/О только до даты увольнения.
+    """
     fo = str(emp.get("fired_on") or "").strip()[:10]
     if fo and not re.match(r"^\d{4}-\d{2}-\d{2}$", fo):
         fo = ""
@@ -5814,17 +5853,18 @@ def _spu_fte_share(
     worked = 0
     for d in day_infos:
         iso = str(d.get("iso") or "")[:10]
-        if fo and iso and iso >= fo:
-            continue
         st = _spu_peek_timesheet_status(ws, str(emp.get("id") or ""), d)
         if _spu_is_schedule_weekend(dept_code, d, st):
             continue
         sched += 1
+        if fo and iso and iso >= fo:
+            continue
         if st in ("Я", "О"):
             worked += 1
     if sched <= 0:
         return None
-    return worked / float(sched)
+    share = worked / float(sched)
+    return 1.0 if share > 1.0 else share
 
 
 def _spu_fte_has_staff_marks(
@@ -5835,6 +5875,26 @@ def _spu_fte_has_staff_marks(
         if st in ("Я", "О", "ОТ", "Б", "Л", "П"):
             return True
     return False
+
+
+def _spu_fte_timesheet_complete(
+    ws: dict, emp: dict, dept_code: str, day_infos: list[dict[str, Any]]
+) -> bool:
+    """Полнота: на каждый предусмотренный день есть Я/О/ОТ/Б/Л/П. Аутсорс не проверяется здесь."""
+    fo = str(emp.get("fired_on") or "").strip()[:10]
+    if fo and not re.match(r"^\d{4}-\d{2}-\d{2}$", fo):
+        fo = ""
+    eid = str(emp.get("id") or "")
+    for d in day_infos:
+        iso = str(d.get("iso") or "")[:10]
+        if fo and iso and iso >= fo:
+            continue
+        st = _spu_peek_timesheet_status(ws, eid, d)
+        if _spu_is_schedule_weekend(dept_code, d, st):
+            continue
+        if st not in ("Я", "О", "ОТ", "Б", "Л", "П"):
+            return False
+    return True
 
 
 def _spu_collect_timesheet_months(payload: dict) -> set[str]:
@@ -5911,12 +5971,22 @@ def _spu_week_ends_for_months(months: set[str]) -> list[str]:
     return ends
 
 
+def _spu_headcount_scope_codes(scope: str) -> list[str]:
+    raw = str(scope or "")
+    if raw == "territory":
+        return [c for c in ("office", "warehouse", "drivers")]
+    if raw:
+        return [raw]
+    return [c for c in ("shop", "office", "warehouse", "drivers")]
+
+
 def _spu_build_headcount_fte_by_week(
     payload: dict, week_ends: list[str]
 ) -> dict[str, dict[str, float]]:
     """
-    Зеркало mgmtTimesheetHeadcountEquivalent: сумма долей FTE (без Math.round).
-    Ключи: код подразделения + "" (все PAYROLL_DEPT_CODES с общим seen).
+    Зеркало mgmtTimesheetHeadcountEquivalentLive: сумма долей FTE (без round).
+    Ключи: код подразделения + "" (компания) + "territory".
+    Аутсорсинг любого подразделения: 1 при действии на конец среды (табель не нужен).
     Без передачи персональных табелей — только агрегат на конец недели.
     """
     out: dict[str, dict[str, float]] = {}
@@ -5940,7 +6010,6 @@ def _spu_build_headcount_fte_by_week(
             ws = by_code.get(code)
             if not ws:
                 continue
-            territory = code in TERRITORY_CODES
             emps = ws.get("employees")
             if not isinstance(emps, list):
                 continue
@@ -5951,9 +6020,7 @@ def _spu_build_headcount_fte_by_week(
                 if not eid or eid in seen or eid in _SPU_CHANNEL_IDS:
                     continue
                 seen.add(eid)
-                outsrc = emp.get("outsourcing") is True
-                has_marks = _spu_fte_has_staff_marks(ws, eid, day_infos)
-                if outsrc and territory and not has_marks:
+                if emp.get("outsourcing") is True:
                     if _spu_employee_active_on(emp, week_end):
                         total += 1.0
                     continue
@@ -5963,16 +6030,474 @@ def _spu_build_headcount_fte_by_week(
         return total
 
     all_codes = [c for c in ("shop", "office", "warehouse", "drivers") if c in by_code]
+    terr_codes = [c for c in ("office", "warehouse", "drivers") if c in by_code]
     for week_end in week_ends:
         day_infos = _spu_week_day_infos(week_end)
         if not day_infos:
             continue
         for code in all_codes:
-            val = compute([code], day_infos, week_end)
-            out.setdefault(code, {})[week_end] = val
+            out.setdefault(code, {})[week_end] = compute([code], day_infos, week_end)
         if all_codes:
             out.setdefault("", {})[week_end] = compute(all_codes, day_infos, week_end)
+        if terr_codes:
+            out.setdefault("territory", {})[week_end] = compute(terr_codes, day_infos, week_end)
     return out
+
+
+SPU_HEADCOUNT_FTE_ALGO = "fte_share_v2_2026_11"
+SPU_HEADCOUNT_FACTS_PATH = "management.spuHeadcountFacts"
+
+
+def _spu_headcount_moscow_tz():
+    """Europe/Moscow; fallback UTC+3 если tzdata недоступна (embeddable CPython)."""
+    try:
+        return ZoneInfo("Europe/Moscow")
+    except Exception:
+        return timezone(timedelta(hours=3), name="Europe/Moscow")
+
+
+SPU_HEADCOUNT_TZ = _spu_headcount_moscow_tz()
+
+
+def _spu_moscow_now(now: datetime | None = None) -> datetime:
+    """Текущее время в Europe/Moscow (не зависит от TZ процесса)."""
+    tz = SPU_HEADCOUNT_TZ
+    if now is None:
+        return datetime.now(tz)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=tz)
+    return now.astimezone(tz)
+
+
+def _spu_headcount_finalize_eligible(week_end_iso: str, now_moscow: datetime) -> bool:
+    """
+    Окончательная фиксация недели, закончившейся в среду week_end,
+    разрешена не раньше четверга 11:00 Europe/Moscow (день после среды).
+    """
+    end = _spu_parse_iso_date(week_end_iso)
+    if not end:
+        return False
+    thu = end.date() + timedelta(days=1)
+    earliest = datetime(thu.year, thu.month, thu.day, 11, 0, 0, tzinfo=SPU_HEADCOUNT_TZ)
+    return _spu_moscow_now(now_moscow) >= earliest
+
+
+def spu_headcount_default_auto_week_end(
+    *,
+    today_iso: str | None = None,
+    now_moscow: datetime | None = None,
+) -> str | None:
+    """
+    Единственная неделя для автоматического job: последняя среда отчётной недели,
+    для которой уже наступил четверг 11:00 Europe/Moscow и week_end < today.
+    Не сканирует все месяцы табеля.
+    """
+    now_m = _spu_moscow_now(now_moscow)
+    today = str(today_iso or now_m.strftime("%Y-%m-%d"))[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", today):
+        return None
+    base = _spu_parse_iso_date(today)
+    if not base:
+        return None
+    for back in range(0, 28):
+        d = base - timedelta(days=back)
+        if (d.weekday() + 1) % 7 != 3:  # JS Wednesday
+            continue
+        we = d.strftime("%Y-%m-%d")
+        if not (we < today):
+            continue
+        if not _spu_headcount_finalize_eligible(we, now_m):
+            continue
+        return we
+    return None
+
+
+def spu_headcount_latest_eligible_week_end(
+    *,
+    today_iso: str | None = None,
+    now_moscow: datetime | None = None,
+) -> str | None:
+    """
+    Единственная неделя для авто-job: последняя среда отчётной недели,
+    для которой уже наступил четверг 11:00 Europe/Moscow и week_end < today.
+    Не сканирует все месяцы табеля.
+    """
+    now_m = _spu_moscow_now(now_moscow)
+    today = str(today_iso or now_m.strftime("%Y-%m-%d"))[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", today):
+        return None
+    base = _spu_parse_iso_date(today)
+    if not base:
+        return None
+    latest: str | None = None
+    for i in range(0, 28):
+        cand = base - timedelta(days=i)
+        if (cand.weekday() + 1) % 7 != 3:  # JS Wednesday
+            continue
+        we = cand.strftime("%Y-%m-%d")
+        if not (we < today):
+            continue
+        if not _spu_headcount_finalize_eligible(we, now_m):
+            continue
+        if latest is None or we > latest:
+            latest = we
+    return latest
+
+
+def _spu_headcount_facts_root(payload: dict) -> dict:
+    mgmt = payload.get("management")
+    if not isinstance(mgmt, dict):
+        mgmt = {}
+        payload["management"] = mgmt
+    root = mgmt.get("spuHeadcountFacts")
+    if not isinstance(root, dict):
+        root = {}
+        mgmt["spuHeadcountFacts"] = root
+    return root
+
+
+def _spu_headcount_period_key(week_start_iso: str) -> str:
+    return "week:" + str(week_start_iso or "")[:10]
+
+
+def _spu_headcount_week_start_from_end(week_end_iso: str) -> str | None:
+    end = _spu_parse_iso_date(week_end_iso)
+    if not end:
+        return None
+    start = end - timedelta(days=6)
+    return start.strftime("%Y-%m-%d")
+
+
+def _spu_headcount_scope_complete(
+    payload: dict, scope: str, day_infos: list[dict[str, Any]]
+) -> bool:
+    """Полнота табеля области: аутсорс не блокирует; штат — отметки на каждый schedule-день."""
+    workspaces = payload.get("workspaces")
+    if not isinstance(workspaces, list):
+        return False
+    by_code: dict[str, dict] = {}
+    for ws in workspaces:
+        if not isinstance(ws, dict):
+            continue
+        code = str(ws.get("code") or "").strip()
+        if code in PAYROLL_DEPT_CODES:
+            by_code[code] = ws
+    codes = [c for c in _spu_headcount_scope_codes(scope) if c in by_code]
+    if not codes and scope not in ("", "territory"):
+        return False
+    seen: set[str] = set()
+    for code in codes:
+        ws = by_code.get(code)
+        if not ws:
+            continue
+        emps = ws.get("employees")
+        if not isinstance(emps, list):
+            continue
+        for emp in emps:
+            if not isinstance(emp, dict):
+                continue
+            eid = str(emp.get("id") or "").strip()
+            if not eid or eid in seen or eid in _SPU_CHANNEL_IDS:
+                continue
+            seen.add(eid)
+            if emp.get("outsourcing") is True:
+                continue
+            if not _spu_fte_timesheet_complete(ws, emp, code, day_infos):
+                return False
+    return True
+
+
+def spu_headcount_finalize_closed_weeks(
+    payload: dict,
+    *,
+    today_iso: str | None = None,
+    week_ends: list[str] | None = None,
+    dry_run: bool = False,
+    now_moscow: datetime | None = None,
+    skip_schedule_gate: bool = False,
+) -> dict[str, Any]:
+    """
+    Серверная автофиксация FTE-численности закрытых полных недель.
+    Не вызывать из GET/read. Идемпотентно: final/corrected не перезаписываются.
+    Окончательная фиксация — не раньше четверга 11:00 Europe/Moscow после среды недели.
+    Возвращает отчёт: finalized / skipped / errors.
+    """
+    report: dict[str, Any] = {
+        "algo": SPU_HEADCOUNT_FTE_ALGO,
+        "dry_run": bool(dry_run),
+        "finalized": [],
+        "skipped": [],
+        "errors": [],
+        "wrote_facts": False,
+    }
+    if not isinstance(payload, dict):
+        report["errors"].append({"reason": "bad_payload"})
+        return report
+    now_m = _spu_moscow_now(now_moscow)
+    today = str(today_iso or now_m.strftime("%Y-%m-%d"))[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", today):
+        report["errors"].append({"reason": "bad_today"})
+        return report
+    if week_ends is None:
+        months = _spu_collect_timesheet_months(payload)
+        week_ends = _spu_week_ends_for_months(months)
+    scopes = ["", "territory", "shop", "office", "warehouse", "drivers"]
+    root = None if dry_run else _spu_headcount_facts_root(payload)
+    # Live-значения для dry_run / записи
+    live_map = _spu_build_headcount_fte_by_week(payload, list(week_ends or []))
+    for week_end in list(week_ends or []):
+        we = str(week_end or "")[:10]
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", we):
+            continue
+        if not (we < today):
+            report["skipped"].append({"week_end": we, "reason": "open_week"})
+            continue
+        if not skip_schedule_gate and not _spu_headcount_finalize_eligible(we, now_m):
+            report["skipped"].append(
+                {"week_end": we, "reason": "before_thursday_11_moscow"}
+            )
+            continue
+        week_start = _spu_headcount_week_start_from_end(we)
+        if not week_start:
+            report["errors"].append({"week_end": we, "reason": "bad_week"})
+            continue
+        period_key = _spu_headcount_period_key(week_start)
+        day_infos = _spu_week_day_infos(we)
+        if not day_infos:
+            report["errors"].append({"week_end": we, "reason": "no_days"})
+            continue
+        for scope in scopes:
+            scope_key = str(scope)
+            existing = None
+            if isinstance(payload.get("management"), dict):
+                facts = payload["management"].get("spuHeadcountFacts")
+                if isinstance(facts, dict):
+                    week_bucket = facts.get(period_key)
+                    if isinstance(week_bucket, dict):
+                        existing = week_bucket.get(scope_key)
+            if (
+                isinstance(existing, dict)
+                and existing.get("status") in ("final", "corrected")
+                and existing.get("value") is not None
+            ):
+                report["skipped"].append(
+                    {
+                        "week_end": we,
+                        "scope": scope_key,
+                        "reason": "already_final",
+                    }
+                )
+                continue
+            if not _spu_headcount_scope_complete(payload, scope_key, day_infos):
+                report["skipped"].append(
+                    {
+                        "week_end": we,
+                        "scope": scope_key,
+                        "reason": "incomplete_timesheet",
+                    }
+                )
+                continue
+            branch = live_map.get(scope_key) or {}
+            if we not in branch:
+                report["skipped"].append(
+                    {
+                        "week_end": we,
+                        "scope": scope_key,
+                        "reason": "no_live_value",
+                    }
+                )
+                continue
+            value = float(branch[we])
+            rec = {
+                "value": value,
+                "status": "final",
+                "algo": SPU_HEADCOUNT_FTE_ALGO,
+                "scope": scope_key,
+                "period_key": period_key,
+                "week_start": week_start,
+                "week_end": we,
+                "source": "auto_finalize",
+                "finalized_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            if dry_run:
+                report["finalized"].append(dict(rec))
+                continue
+            try:
+                assert root is not None
+                week_bucket = root.get(period_key)
+                if not isinstance(week_bucket, dict):
+                    week_bucket = {}
+                    root[period_key] = week_bucket
+                # Защита от гонки: повторно проверить перед записью
+                cur = week_bucket.get(scope_key)
+                if (
+                    isinstance(cur, dict)
+                    and cur.get("status") in ("final", "corrected")
+                ):
+                    report["skipped"].append(
+                        {
+                            "week_end": we,
+                            "scope": scope_key,
+                            "reason": "already_final_race",
+                        }
+                    )
+                    continue
+                week_bucket[scope_key] = rec
+                report["wrote_facts"] = True
+                report["finalized"].append(
+                    {"week_end": we, "scope": scope_key, "value": value}
+                )
+            except Exception as exc:  # noqa: BLE001 — отчёт об ошибке, повтор снаружи
+                report["errors"].append(
+                    {
+                        "week_end": we,
+                        "scope": scope_key,
+                        "reason": "save_error",
+                        "error": str(exc),
+                    }
+                )
+    return report
+
+
+def spu_headcount_preview_week(
+    payload: dict, *, week_start_iso: str = "2026-11-19"
+) -> dict[str, Any]:
+    """
+    Dry-run предпросмотр численности за одну отчётную неделю (без записи).
+    Не подставляет «текущий» состав отдельно от payload: считает по workspaces/табелю в снимке.
+    """
+    start = str(week_start_iso or "")[:10]
+    end = None
+    dt = _spu_parse_iso_date(start)
+    if dt:
+        end = (dt + timedelta(days=6)).strftime("%Y-%m-%d")
+    out: dict[str, Any] = {
+        "period_key": _spu_headcount_period_key(start),
+        "week_start": start,
+        "week_end": end,
+        "algo": SPU_HEADCOUNT_FTE_ALGO,
+        "scopes": {},
+        "outsourcing": {},
+        "completeness": {},
+        "data_sufficiency": {"ok": True, "notes": []},
+    }
+    if not end:
+        out["data_sufficiency"] = {"ok": False, "notes": ["bad_week_start"]}
+        return out
+    day_infos = _spu_week_day_infos(end)
+    live = _spu_build_headcount_fte_by_week(payload, [end])
+    scopes = ["", "territory", "shop", "office", "warehouse", "drivers"]
+    for scope in scopes:
+        val = (live.get(scope) or {}).get(end)
+        out["scopes"][scope if scope else "company"] = val
+        out["completeness"][scope if scope else "company"] = _spu_headcount_scope_complete(
+            payload, scope, day_infos
+        )
+    # Аутсорсинг по областям (действующие на конец среды)
+    workspaces = payload.get("workspaces") if isinstance(payload, dict) else None
+    by_code: dict[str, dict] = {}
+    if isinstance(workspaces, list):
+        for ws in workspaces:
+            if isinstance(ws, dict):
+                code = str(ws.get("code") or "").strip()
+                if code in PAYROLL_DEPT_CODES:
+                    by_code[code] = ws
+
+    def count_outsrc(codes: list[str]) -> dict[str, Any]:
+        seen: set[str] = set()
+        n = 0
+        ids: list[str] = []
+        for code in codes:
+            ws = by_code.get(code)
+            if not ws:
+                continue
+            for emp in ws.get("employees") or []:
+                if not isinstance(emp, dict) or emp.get("outsourcing") is not True:
+                    continue
+                eid = str(emp.get("id") or "").strip()
+                if not eid or eid in seen or eid in _SPU_CHANNEL_IDS:
+                    continue
+                seen.add(eid)
+                if _spu_employee_active_on(emp, end):
+                    n += 1
+                    ids.append(eid)
+        return {"count": n, "employee_ids": ids}
+
+    out["outsourcing"] = {
+        "company": count_outsrc(["shop", "office", "warehouse", "drivers"]),
+        "territory": count_outsrc(["office", "warehouse", "drivers"]),
+        "shop": count_outsrc(["shop"]),
+    }
+    notes: list[str] = []
+    if not by_code:
+        notes.append("no_workspaces")
+    if not any(
+        isinstance(ws.get("timesheet"), dict) and ws.get("timesheet")
+        for ws in by_code.values()
+    ):
+        notes.append("no_timesheet_months_in_snapshot")
+    for label, complete in out["completeness"].items():
+        if not complete:
+            notes.append("incomplete:" + str(label))
+    out["data_sufficiency"] = {"ok": len(notes) == 0, "notes": notes}
+    return out
+
+
+def spu_headcount_correct_fact(
+    payload: dict,
+    *,
+    period_key: str,
+    scope: str,
+    value: float,
+    actor: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """Контролируемая корректировка уже зафиксированного факта с аудитом предыдущего значения."""
+    if not isinstance(payload, dict):
+        return {"ok": False, "reason": "bad_payload"}
+    root = _spu_headcount_facts_root(payload)
+    pk = str(period_key or "")
+    sk = str(scope if scope is not None else "")
+    week_bucket = root.get(pk)
+    if not isinstance(week_bucket, dict):
+        week_bucket = {}
+        root[pk] = week_bucket
+    prev = week_bucket.get(sk) if isinstance(week_bucket.get(sk), dict) else None
+    if not (isinstance(prev, dict) and prev.get("status") in ("final", "corrected")):
+        return {"ok": False, "reason": "not_final"}
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return {"ok": False, "reason": "bad_value"}
+    if num != num or num in (float("inf"), float("-inf")):
+        return {"ok": False, "reason": "bad_value"}
+    audit = list(prev.get("audit") or []) if isinstance(prev.get("audit"), list) else []
+    audit.append(
+        {
+            "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "actor": str(actor or ""),
+            "note": str(note or ""),
+            "previous_value": prev.get("value"),
+            "previous_status": prev.get("status"),
+        }
+    )
+    week_bucket[sk] = {
+        "value": num,
+        "status": "corrected",
+        "algo": prev.get("algo") or SPU_HEADCOUNT_FTE_ALGO,
+        "scope": sk,
+        "period_key": pk,
+        "week_start": prev.get("week_start"),
+        "week_end": prev.get("week_end"),
+        "source": "correction",
+        "finalized_at": prev.get("finalized_at"),
+        "corrected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "audit": audit,
+    }
+    bump_record_meta(
+        payload, SPU_HEADCOUNT_FACTS_PATH, str(actor or "correction"), exclusive=True
+    )
+    return {"ok": True, "record": week_bucket[sk]}
 
 
 def spu_worktime_overall_by_day(payload: dict) -> dict | None:
@@ -6531,8 +7056,10 @@ def prepare_put_payload(current: dict, incoming: dict, user: dict) -> tuple[dict
             if fr_err:
                 return None, fr_err
             stored = _merge_admin_payload(current, incoming)
+            stored = _preserve_spu_headcount_facts(current, stored)
             # Старый PUT не должен затирать записи, уже обновлённые точечным API.
             stored = protect_wt_records_on_put(current, stored, incoming)
+            stored = _preserve_spu_headcount_facts(current, stored)
             stored = _fr_lists_put_apply(stored, fr_plans)
             # Изменения через PUT поднимают record_v — иначе op не увидит конфликт.
             return sync_record_versions_after_put(current, stored, user), None
@@ -6548,7 +7075,9 @@ def prepare_put_payload(current: dict, incoming: dict, user: dict) -> tuple[dict
         if isinstance(stored, dict) and "employeeIdCounters" not in incoming:
             if isinstance(current.get("employeeIdCounters"), dict):
                 stored["employeeIdCounters"] = _clone(current.get("employeeIdCounters"))
+        stored = _preserve_spu_headcount_facts(current, stored)
         stored = protect_wt_records_on_put(current, stored, incoming)
+        stored = _preserve_spu_headcount_facts(current, stored)
         stored = _fr_lists_put_apply(stored, fr_plans)
         stored = sync_record_versions_after_put(current, stored, user)
         return stored, None

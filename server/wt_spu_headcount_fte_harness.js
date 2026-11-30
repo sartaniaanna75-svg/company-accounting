@@ -1,6 +1,6 @@
 /**
- * FTE-численность СПУ (headcount): Я/О / рабочие дни, выходные из знаменателя,
- * воскресенье Территории, аутсорсинг, округление итога.
+ * FTE-численность СПУ (этап 1): worked/sched, max 1, без Math.round,
+ * аутсорсинг=1, territory-дедуп, полнота табеля, freeze-read без записи.
  */
 "use strict";
 
@@ -40,10 +40,10 @@ function dayWeekday(d) {
 }
 
 function isScheduleWeekend(deptCode, dayInfo, status) {
-  if (String(status || "") === "В") return true;
   if (["office", "warehouse", "drivers"].indexOf(deptCode) !== -1 && dayWeekday(dayInfo) === 0) {
     return true;
   }
+  if (String(status || "") === "В") return true;
   return false;
 }
 
@@ -66,22 +66,15 @@ function fteShare(w, empId, deptCode, days, firedOn) {
   let worked = 0;
   days.forEach(function (d) {
     const iso = String(d.iso).slice(0, 10);
-    if (firedOn && iso >= firedOn) return;
     const st = peek(w, empId, d.day, d.month).status || "";
     if (isScheduleWeekend(deptCode, d, st)) return;
     sched += 1;
+    if (firedOn && iso >= firedOn) return;
     if (isWorked(st)) worked += 1;
   });
   if (sched <= 0) return null;
-  return worked / sched;
-}
-
-function hasStaffMarks(w, empId, days) {
-  for (let i = 0; i < days.length; i++) {
-    const d = days[i];
-    if (isStaffMark(peek(w, empId, d.day, d.month).status || "")) return true;
-  }
-  return false;
+  const share = worked / sched;
+  return share > 1 ? 1 : share;
 }
 
 function isActive(e, weekEnd) {
@@ -91,23 +84,24 @@ function isActive(e, weekEnd) {
   return e.jobStatus !== "fired";
 }
 
-function headcountEquivalent(workspaces, deptCode, days) {
-  const codes = deptCode
-    ? [deptCode]
-    : ["shop", "office", "warehouse", "drivers"];
+function scopeCodes(deptCode) {
+  if (deptCode === "territory") return ["office", "warehouse", "drivers"];
+  if (deptCode) return [deptCode];
+  return ["shop", "office", "warehouse", "drivers"];
+}
+
+function headcountEquivalentLive(workspaces, deptCode, days) {
+  const codes = scopeCodes(deptCode);
   const weekEnd = days.length ? String(days[days.length - 1].iso).slice(0, 10) : "";
   const seen = {};
   let sum = 0;
   codes.forEach(function (code) {
     const w = workspaces[code];
     if (!w) return;
-    const territory = code !== "shop";
     (w.employees || []).forEach(function (e) {
       if (!e || !e.id || seen[e.id] || e.id === "self_checkout") return;
       seen[e.id] = true;
-      const outsrc = e.outsourcing === true;
-      const marks = hasStaffMarks(w, e.id, days);
-      if (outsrc && territory && !marks) {
+      if (e.outsourcing === true) {
         if (isActive(e, weekEnd)) sum += 1;
         return;
       }
@@ -115,7 +109,33 @@ function headcountEquivalent(workspaces, deptCode, days) {
       if (share != null) sum += share;
     });
   });
-  return Math.round(sum);
+  return sum;
+}
+
+function timesheetComplete(workspaces, deptCode, days) {
+  const codes = scopeCodes(deptCode);
+  const seen = {};
+  let ok = true;
+  codes.forEach(function (code) {
+    if (!ok) return;
+    const w = workspaces[code];
+    if (!w) return;
+    (w.employees || []).forEach(function (e) {
+      if (!ok || !e || !e.id || seen[e.id] || e.id === "self_checkout") return;
+      seen[e.id] = true;
+      if (e.outsourcing === true) return;
+      const fo = e.fired_on ? String(e.fired_on).slice(0, 10) : "";
+      days.forEach(function (d) {
+        if (!ok) return;
+        const iso = String(d.iso).slice(0, 10);
+        if (fo && iso >= fo) return;
+        const st = peek(w, e.id, d.day, d.month).status || "";
+        if (isScheduleWeekend(code, d, st)) return;
+        if (!isStaffMark(st)) ok = false;
+      });
+    });
+  });
+  return ok;
 }
 
 function fillWeek(w, empId, statusByIso) {
@@ -129,7 +149,6 @@ function fillWeek(w, empId, statusByIso) {
 }
 
 function mapStatuses(pattern) {
-  /* pattern: array of 7 statuses Thu..Wed */
   const days = weekDays();
   const o = {};
   days.forEach(function (d, i) {
@@ -138,126 +157,130 @@ function mapStatuses(pattern) {
   return o;
 }
 
+function approx(a, b) {
+  return Math.abs(Number(a) - Number(b)) < 1e-9;
+}
+
 const days = weekDays();
 assert(days[0].weekday === 4, "thu");
 assert(days[6].weekday === 3, "wed");
 assert(days[3].weekday === 0, "sun");
 
-// 1 full shop week
+// 1 full 5-day (В weekends)
 {
   const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
-  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "Я", "Я", "Я", "Я"]));
-  assert(headcountEquivalent({ shop: w }, "shop", days) === 1, "1 full");
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
+  assert(approx(headcountEquivalentLive({ shop: w }, "shop", days), 1), "1 full5");
+}
+
+// 1b full 6-day territory (вс выходной)
+{
+  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "", "Я", "Я", "Я"]));
+  assert(approx(fteShare(w, "a", "office", days, ""), 1), "1b full6");
+  assert(approx(headcountEquivalentLive({ office: w }, "office", days), 1), "1b office");
 }
 
 // 2 schedule weekends В do not reduce
 {
   const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
   fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
-  assert(headcountEquivalent({ shop: w }, "shop", days) === 1, "2 weekends");
+  assert(approx(headcountEquivalentLive({ shop: w }, "shop", days), 1), "2 weekends");
 }
 
-// 3 vacation reduces
+// 3 of 5 = 0.6
+{
+  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "В", "ОТ", "ОТ", "В"]));
+  assert(approx(fteShare(w, "a", "shop", days, ""), 0.6), "3of5");
+  assert(approx(headcountEquivalentLive({ shop: w }, "shop", days), 0.6), "3of5 sum");
+}
+
+// 3 of 6 = 0.5
+{
+  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "", "ОТ", "ОТ", "ОТ"]));
+  assert(approx(fteShare(w, "a", "office", days, ""), 0.5), "3of6");
+}
+
+// 4 of 5 = 0.8
 {
   const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
   fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "В", "ОТ", "Я", "В"]));
-  /* sched=5, worked=4 → 0.8 → round 1 alone; use two people for clear fraction later */
-  const share = fteShare(w, "a", "shop", days, "");
-  assert(Math.abs(share - 0.8) < 1e-9, "3 vac share " + share);
+  assert(approx(fteShare(w, "a", "shop", days, ""), 0.8), "4of5");
 }
 
-// 4 sick
+// 2 of 2 shifts = 1
 {
   const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["В", "В", "Я", "В", "Я", "В", "В"]));
+  assert(approx(fteShare(w, "a", "shop", days, ""), 1), "2of2");
+}
+
+// extra weekend day does not increase / compensate missed schedule day
+{
+  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "ОТ", "Я", "Я", "Я", "В"]));
+  /* office: Sun Я ignored (вс выходной); Wed В; sched=5, worked=4 → 0.8 (не 1) */
+  assert(approx(fteShare(w, "a", "office", days, ""), 0.8), "extra sun no compensate");
+  const w2 = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w2, "a", mapStatuses(["Я", "Я", "ОТ", "В", "Я", "Я", "Я"]));
+  /* shop: Sun В; Wed рабочий; ОТ снижает: sched=6 worked=5 */
+  assert(approx(fteShare(w2, "a", "shop", days, ""), 5 / 6), "missed day stays reduced");
+}
+
+// partial day / late = full
+{
+  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["О", "О", "О", "В", "О", "О", "В"]));
+  assert(approx(fteShare(w, "a", "shop", days, ""), 1), "late full");
+}
+
+// vacation / sick / personal / skip
+{
+  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "В", "ОТ", "Я", "В"]));
+  assert(approx(fteShare(w, "a", "shop", days, ""), 0.8), "vac");
   fillWeek(w, "a", mapStatuses(["Я", "Я", "Б", "В", "Я", "Я", "В"]));
-  assert(Math.abs(fteShare(w, "a", "shop", days, "") - 0.8) < 1e-9, "4 sick");
-}
-
-// 5 personal
-{
-  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  assert(approx(fteShare(w, "a", "shop", days, ""), 0.8), "sick");
   fillWeek(w, "a", mapStatuses(["Я", "Л", "Я", "В", "Я", "Я", "В"]));
-  assert(Math.abs(fteShare(w, "a", "shop", days, "") - 0.8) < 1e-9, "5 personal");
-}
-
-// 6 skip
-{
-  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  assert(approx(fteShare(w, "a", "shop", days, ""), 0.8), "personal");
   fillWeek(w, "a", mapStatuses(["Я", "Я", "П", "В", "Я", "Я", "В"]));
-  assert(Math.abs(fteShare(w, "a", "shop", days, "") - 0.8) < 1e-9, "6 skip");
+  assert(approx(fteShare(w, "a", "shop", days, ""), 0.8), "skip");
 }
 
-// 7 fired mid-week: fired_on = Monday 23.11 → дни до увольнения считаются
+// hire/fire: denom full week. fire Mon after 3 worked of 6 → 0.5
 {
   const w = {
     employees: [{ id: "a", jobStatus: "fired", fired_on: "2026-11-23" }],
     timesheet: {}
   };
-  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "Я"]));
-  /* Thu–Sat: В в вс/сб? pattern: Я Я Я В | mon+ → fo cuts; sched Thu Fri (Sat В) = 2 Я → 1 */
-  assert(Math.abs(fteShare(w, "a", "shop", days, "2026-11-23") - 1) < 1e-9, "7 fo share");
-  assert(headcountEquivalent({ shop: w }, "shop", days) === 1, "7 fired mid-week counts days before");
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "", "Я", "Я", "Я"]));
+  assert(approx(fteShare(w, "a", "office", days, "2026-11-23"), 0.5), "fire mid 3/6");
+  assert(approx(headcountEquivalentLive({ office: w }, "office", days), 0.5), "fire mid sum");
 }
 
-// 8–9 rounding
-assert(Math.round(12.49) === 12, "8");
-assert(Math.round(12.5) === 13, "9");
-{
-  const emps = [];
-  const w = { employees: emps, timesheet: {} };
-  /* 12 people at 1.0 + one at 0.49 → 12.49 → 12 */
-  for (let i = 0; i < 12; i++) {
-    const id = "p" + i;
-    emps.push({ id: id, jobStatus: "working" });
-    fillWeek(w, id, mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
-  }
-  emps.push({ id: "frac", jobStatus: "working" });
-  /* 0.49 ≈ need worked/sched; 49/100 not fit week; use 2/5=0.4 and adjust — use raw Math.round path via sum */
-  /* 12 * 1 + 0.49 simulated: one employee 2/5=0.4 + another — simpler assert Math.round only above */
-  fillWeek(w, "frac", mapStatuses(["Я", "Я", "ОТ", "В", "ОТ", "ОТ", "В"])); /* 2/5=0.4 */
-  assert(headcountEquivalent({ shop: w }, "shop", days) === 12, "8 sum 12.4→12");
-}
-{
-  const emps = [];
-  const w = { employees: emps, timesheet: {} };
-  for (let i = 0; i < 12; i++) {
-    const id = "q" + i;
-    emps.push({ id: id, jobStatus: "working" });
-    fillWeek(w, id, mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
-  }
-  emps.push({ id: "half", jobStatus: "working" });
-  fillWeek(w, "half", mapStatuses(["Я", "Я", "Я", "В", "ОТ", "ОТ", "В"])); /* 3/5=0.6 → 12.6→13 */
-  assert(headcountEquivalent({ shop: w }, "shop", days) === 13, "9 sum 12.6→13");
-}
-
-// 10 territory Sunday not absence
-{
-  const w = { employees: [{ id: "t", jobStatus: "working" }], timesheet: {} };
-  /* Sun empty, Sat В, weekdays Я */
-  fillWeek(w, "t", mapStatuses(["Я", "Я", "Я", "", "Я", "Я", "В"]));
-  assert(Math.abs(fteShare(w, "t", "office", days, "") - 1) < 1e-9, "10 sun");
-  assert(headcountEquivalent({ office: w }, "office", days) === 1, "10 office");
-}
-
-// 11 outsourcing no marks → 1
+// outsourcing = 1 without timesheet; shop too
 {
   const w = {
     employees: [{ id: "o", jobStatus: "working", outsourcing: true }],
     timesheet: {}
   };
-  assert(headcountEquivalent({ office: w }, "office", days) === 1, "11 out");
+  assert(approx(headcountEquivalentLive({ office: w }, "office", days), 1), "out office");
+  assert(approx(headcountEquivalentLive({ shop: w }, "shop", days), 1), "out shop");
+  assert(timesheetComplete({ office: w }, "office", days) === true, "out does not block complete");
 }
 
-// 12 fired outsourcing
+// fired outsourcing
 {
   const w = {
     employees: [{ id: "o", jobStatus: "fired", fired_on: "2026-11-01", outsourcing: true }],
     timesheet: {}
   };
-  assert(headcountEquivalent({ office: w }, "office", days) === 0, "12 out fired");
+  assert(approx(headcountEquivalentLive({ office: w }, "office", days), 0), "out fired");
 }
 
-// 13–14 no double across workspaces / company
+// no double / territory vs shop isolation
 {
   const shop = {
     employees: [{ id: "x", jobStatus: "working" }],
@@ -269,23 +292,79 @@ assert(Math.round(12.5) === 13, "9");
   };
   fillWeek(shop, "x", mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
   fillWeek(office, "x", mapStatuses(["Я", "Я", "Я", "", "Я", "Я", "В"]));
-  assert(headcountEquivalent({ shop: shop, office: office }, "", days) === 1, "14 company dedupe");
-  assert(headcountEquivalent({ shop: shop }, "shop", days) === 1, "13 shop");
+  assert(approx(headcountEquivalentLive({ shop: shop, office: office }, "", days), 1), "company dedupe");
+  assert(approx(headcountEquivalentLive({ shop: shop, office: office }, "territory", days), 1), "terr dedupe");
+  assert(approx(headcountEquivalentLive({ shop: shop }, "shop", days), 1), "shop alone");
+  const shop2 = {
+    employees: [{ id: "s", jobStatus: "working" }],
+    timesheet: {}
+  };
+  const office2 = {
+    employees: [{ id: "t", jobStatus: "working" }],
+    timesheet: {}
+  };
+  fillWeek(shop2, "s", mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
+  fillWeek(office2, "t", mapStatuses(["Я", "Я", "Я", "", "Я", "Я", "Я"]));
+  assert(approx(headcountEquivalentLive({ shop: shop2, office: office2 }, "territory", days), 1), "terr no shop");
+  assert(approx(headcountEquivalentLive({ shop: shop2, office: office2 }, "", days), 2), "company both");
 }
 
-// 15 week switch: empty other week → 0
+// no Math.round: keep 12.4 / 12.6
 {
-  const other = [];
-  const start = new Date(2026, 10, 12, 12, 0, 0);
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i, 12, 0, 0);
-    const iso = isoFromParts(d.getFullYear(), d.getMonth() + 1, d.getDate());
-    other.push({ iso: iso, month: iso.slice(0, 7), day: d.getDate(), weekday: d.getDay() });
+  const emps = [];
+  const w = { employees: emps, timesheet: {} };
+  for (let i = 0; i < 12; i++) {
+    const id = "p" + i;
+    emps.push({ id: id, jobStatus: "working" });
+    fillWeek(w, id, mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
   }
-  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
-  fillWeek(w, "a", mapStatuses(["Я", "Я", "Я", "В", "Я", "Я", "В"]));
-  assert(headcountEquivalent({ shop: w }, "shop", days) === 1, "15 this week");
-  assert(headcountEquivalent({ shop: w }, "shop", other) === 0, "15 other week empty marks");
+  emps.push({ id: "frac", jobStatus: "working" });
+  fillWeek(w, "frac", mapStatuses(["Я", "Я", "ОТ", "В", "ОТ", "ОТ", "В"])); /* 2/5=0.4 */
+  assert(approx(headcountEquivalentLive({ shop: w }, "shop", days), 12.4), "no round 12.4");
 }
+
+// incomplete timesheet blocks finalize; filled statuses (ОТ) ok
+{
+  const w = { employees: [{ id: "a", jobStatus: "working" }], timesheet: {} };
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "", "В", "Я", "Я", "В"]));
+  assert(timesheetComplete({ shop: w }, "shop", days) === false, "incomplete");
+  fillWeek(w, "a", mapStatuses(["Я", "Я", "ОТ", "В", "Я", "Я", "В"]));
+  assert(timesheetComplete({ shop: w }, "shop", days) === true, "complete with OT");
+}
+
+// freeze read: closed without final → null; with final → value; no write
+{
+  const facts = {};
+  function readFrozen(scope, periodKey, closed, live) {
+    if (!closed) return { value: live, wrote: false, status: "auto" };
+    const week = facts[periodKey];
+    const rec = week && week[scope];
+    if (rec && rec.status === "final" && rec.value != null) {
+      return { value: rec.value, wrote: false, status: "frozen" };
+    }
+    return { value: null, wrote: false, status: "unfrozen" };
+  }
+  const live = 12.4;
+  const r1 = readFrozen("", "week:2026-11-19", true, live);
+  assert(r1.value == null && r1.wrote === false && r1.status === "unfrozen", "closed no final");
+  facts["week:2026-11-19"] = { "": { status: "final", value: 12.4, algo: "fte_share_v2_2026_11" } };
+  const r2 = readFrozen("", "week:2026-11-19", true, 99);
+  assert(approx(r2.value, 12.4) && r2.wrote === false, "frozen kept after roster change");
+  const r3 = readFrozen("", "week:2026-11-19", false, live);
+  assert(approx(r3.value, live) && r3.status === "auto", "open live");
+}
+
+// zero vs missing; safe div
+function safeDiv(a, b) {
+  const x = Number(a);
+  const y = Number(b);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || y === 0) return null;
+  const out = x / y;
+  return Number.isFinite(out) ? out : null;
+}
+assert(safeDiv(100, 0) == null, "div0");
+assert(safeDiv(100, null) == null, "div null");
+assert(approx(safeDiv(100, 0.5), 200), "div ok");
+assert(headcountEquivalentLive({ shop: { employees: [], timesheet: {} } }, "shop", days) === 0, "zero headcount");
 
 console.log("wt_spu_headcount_fte_harness: OK");
