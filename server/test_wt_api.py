@@ -15626,6 +15626,17 @@ class WtSpuHeadcountDisplayNameMarkerTests(unittest.TestCase):
         ]
         self.assertIn('if (agg === "headcount")', fact)
         self.assertIn("mgmtTimesheetHeadcountEquivalent(", fact)
+        # Один timesheet/headcount: FTE/unfrozen напрямую (не aggregation_type count → 1|0).
+        from_src = src[
+            src.find("function mgmtReadFromSources(")
+            : src.find("function mgmtIndicatorPlan(")
+        ]
+        self.assertIn('source_type === "timesheet"', from_src)
+        self.assertIn('source_timesheet_agg || "") === "headcount"', from_src)
+        self.assertIn("return mgmtReadSourceFact(use[0], it, stack);", from_src)
+        self.assertIn('source_type === "staff_directory"', from_src)
+        for code in ("co_headcount", "territory_headcount", "shop_headcount"):
+            self.assertIn(code, src)
         harness = root / "server" / "wt_spu_headcount_fte_harness.js"
         self.assertTrue(harness.is_file(), harness)
         node = os.environ.get("WT_NODE") or "node"

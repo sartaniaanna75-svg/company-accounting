@@ -48370,6 +48370,11 @@ function mgmtReadFromSources(it, stack) {
     if (use.length === 1 && use[0] && use[0].source_type === "staff_directory") {
         return mgmtReadSourceFact(use[0], it, stack);
     }
+    // Один timesheet/headcount: FTE и unfrozen (не схлопывать через aggregation_type "count" → 1|0).
+    if (use.length === 1 && use[0] && use[0].source_type === "timesheet"
+        && String(use[0].source_timesheet_agg || "") === "headcount") {
+        return mgmtReadSourceFact(use[0], it, stack);
+    }
     const facts = use.map(function (s) {
         const read = mgmtReadSourceFact(s, it, stack);
         return read && read.value != null && read.value !== "" && Number.isFinite(Number(read.value)) ? Number(read.value) : null;

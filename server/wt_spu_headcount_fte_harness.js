@@ -367,4 +367,53 @@ assert(safeDiv(100, null) == null, "div null");
 assert(approx(safeDiv(100, 0.5), 200), "div ok");
 assert(headcountEquivalentLive({ shop: { employees: [], timesheet: {} } }, "shop", days) === 0, "zero headcount");
 
+// mgmtReadFromSources: один timesheet/headcount — не через aggregation_type "count"
+{
+  function aggregateNumbers(values, type) {
+    const nums = (values || []).filter(function (v) {
+      return v != null && v !== "" && Number.isFinite(Number(v));
+    }).map(Number);
+    const agg = String(type || "sum");
+    if (agg === "count") return nums.length;
+    if (!nums.length) return null;
+    return nums.reduce(function (a, b) {
+      return a + b;
+    }, 0);
+  }
+  function readFromSourcesBypass(srcRead, aggregationType) {
+    const use = [{ source_type: "timesheet", source_timesheet_agg: "headcount" }];
+    if (use.length === 1 && use[0].source_type === "timesheet"
+        && String(use[0].source_timesheet_agg || "") === "headcount") {
+      return srcRead;
+    }
+    const facts = [srcRead.value != null && Number.isFinite(Number(srcRead.value))
+      ? Number(srcRead.value) : null];
+    const value = aggregateNumbers(facts, aggregationType || "sum");
+    return { value: value, status: value == null ? "missing" : "auto" };
+  }
+  function readFromSourcesLegacyCount(srcRead) {
+    const facts = [srcRead.value != null && Number.isFinite(Number(srcRead.value))
+      ? Number(srcRead.value) : null];
+    const value = aggregateNumbers(facts, "count");
+    return { value: value, status: value == null ? "missing" : "auto" };
+  }
+  const liveFte = { value: 12.4, status: "auto" };
+  const unfrozen = { value: null, status: "unfrozen" };
+  const frozen = { value: 7.5, status: "auto" };
+  const bypassLive = readFromSourcesBypass(liveFte, "count");
+  assert(approx(bypassLive.value, 12.4) && bypassLive.status === "auto", "bypass keeps FTE");
+  const bypassUnf = readFromSourcesBypass(unfrozen, "count");
+  assert(bypassUnf.value == null && bypassUnf.status === "unfrozen", "bypass keeps unfrozen");
+  const bypassFin = readFromSourcesBypass(frozen, "count");
+  assert(approx(bypassFin.value, 7.5), "bypass keeps frozen value");
+  const legacyLive = readFromSourcesLegacyCount(liveFte);
+  assert(legacyLive.value === 1, "legacy count collapses FTE to 1");
+  const legacyUnf = readFromSourcesLegacyCount(unfrozen);
+  assert(legacyUnf.value === 0 && legacyUnf.status === "auto", "legacy count turns unfrozen into 0");
+  // days source must still aggregate (no headcount bypass)
+  const daysSrc = { source_type: "timesheet", source_timesheet_agg: "days" };
+  assert(!(daysSrc.source_type === "timesheet"
+    && String(daysSrc.source_timesheet_agg || "") === "headcount"), "days not bypassed");
+}
+
 console.log("wt_spu_headcount_fte_harness: OK");
