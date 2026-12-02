@@ -45,10 +45,24 @@ Ok (($saveSlice -split "spuWouldCycle\(").Count -ge 4) "three wouldCycle call si
 Ok ($saveSlice -match 'spuWouldCycle\([^)]+"both"\)') "calculated/worktime side both"
 Ok ($saveSlice -match 'spuIndFormPlanCalcOn \? "plan" : "both"') "manual side plan when plan formula on"
 
-# Operand list does not filter by WouldCycle
+# Operand list does not filter by WouldCycle; self allowed only via allowSelf (prev week)
 $opIdx = $app.IndexOf("function spuFormulaOperandIndicators(")
-$opSlice = $app.Substring($opIdx, [Math]::Min(1500, $app.Length - $opIdx))
+Ok ($opIdx -gt 0) "spuFormulaOperandIndicators"
+$opSlice = $app.Substring($opIdx, [Math]::Min(2200, $app.Length - $opIdx))
 Ok ($opSlice -notmatch "spuWouldCycle") "operand list not gated by WouldCycle"
+Ok ($opSlice -match "allowSelf") "operand allowSelf option"
+Ok ($opSlice -match "selfId && x\.indicator_id === selfId && !allowSelf") "self excluded unless allowSelf"
+
+$chipsIdx = $app.IndexOf("function spuIndFormulaChipsHtml(")
+Ok ($chipsIdx -gt 0) "spuIndFormulaChipsHtml"
+$chipsSlice = $app.Substring($chipsIdx, [Math]::Min(3500, $app.Length - $chipsIdx))
+Ok ($chipsSlice -match "Number\(tok\.week_offset\) === -1") "chips allowSelf for prev week"
+Ok ($chipsSlice -match "allowSelf: allowSelf") "chips pass allowSelf"
+
+$chgIdx = $app.IndexOf("function spuIndFormulaChangeKind(")
+Ok ($chgIdx -gt 0) "spuIndFormulaChangeKind"
+$chgSlice = $app.Substring($chgIdx, [Math]::Min(1800, $app.Length - $chgIdx))
+Ok ($chgSlice -match "week_offset\) !== -1 && selfId") "changeKind clears self on current week"
 
 $nodeCandidates = @(
   (Get-Command node -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
@@ -61,5 +75,8 @@ Ok ($node -ne $null) "node"
 & $node (Join-Path $PSScriptRoot "wt_spu_plan_fact_cycle_harness.js")
 if ($LASTEXITCODE -ne 0) { throw "FAIL harness" }
 Write-Host "OK harness"
+& $node (Join-Path $PSScriptRoot "wt_spu_formula_operand_self_harness.js")
+if ($LASTEXITCODE -ne 0) { throw "FAIL operand self harness" }
+Write-Host "OK operand self harness"
 
 Write-Host "OK test_wt_spu_plan_fact_cycle_markers"

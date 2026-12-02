@@ -49716,8 +49716,14 @@ function renderSpuIndWorktimePlanFormulaBox() {
     box.innerHTML = html;
 }
 
-function spuFormulaOperandIndicators(excludeId) {
+/**
+ * Список показателей для чипа формулы.
+ * opts.allowSelf — true только для «предыдущая неделя» (week_offset === -1):
+ * self→prev week не цикл; same-week self по-прежнему исключается.
+ */
+function spuFormulaOperandIndicators(excludeId, opts) {
     const selfId = String(excludeId || ((document.getElementById("spuIndId") || {}).value || ""));
+    const allowSelf = !!(opts && opts.allowSelf);
     const keepIds = {};
     (spuIndFormFormula || []).forEach(function (tok) {
         if (tok && tok.t === "ind" && tok.id) keepIds[tok.id] = true;
@@ -49733,7 +49739,7 @@ function spuFormulaOperandIndicators(excludeId) {
     };
     return ((appData.management && appData.management.indicators) || []).filter(function (x) {
         if (!x || !x.indicator_id || x.is_deleted) return false;
-        if (selfId && x.indicator_id === selfId) return false;
+        if (selfId && x.indicator_id === selfId && !allowSelf) return false;
         if (keepIds[x.indicator_id]) return true;
         if (typeof spuIndicatorIsLive === "function" && !spuIndicatorIsLive(x)) return false;
         return x.is_active !== false;
@@ -49896,6 +49902,7 @@ function spuIndFormulaChipKindSelectHtml(tok, i, which) {
 function spuIndFormulaChipsHtml(which, inds) {
     const w = which === "plan" ? "plan" : "fact";
     const tokens = spuIndFormTokenList(w);
+    const selfId = ((document.getElementById("spuIndId") || {}).value || "");
     let html = '<div class="spu-fx-row">';
     if (!tokens.length) {
         html += '<span class="note">Формула пуста. Нажмите «+ Добавить элемент».</span>';
@@ -49904,9 +49911,14 @@ function spuIndFormulaChipsHtml(which, inds) {
         html += '<div class="spu-fx-chip" data-i="' + i + '" data-fx="' + w + '">';
         html += spuIndFormulaChipKindSelectHtml(tok, i, w);
         if (tok && tok.t === "ind") {
+            /* Список зависит от вида: prev-week (m1) допускает self; текущая неделя — нет. */
+            const allowSelf = Number(tok.week_offset) === -1;
+            const chipInds = typeof spuFormulaOperandIndicators === "function"
+                ? spuFormulaOperandIndicators(selfId, { allowSelf: allowSelf })
+                : (inds || []);
             html += '<select onchange="spuIndFormulaSetInd(' + i + ',this.value,\'' + w + '\')" title="Показатель СПУ">'
                 + '<option value="">— выберите —</option>';
-            (inds || []).forEach(function (x) {
+            chipInds.forEach(function (x) {
                 html += '<option value="' + escapeAttribute(x.indicator_id) + '"'
                     + (tok.id === x.indicator_id ? " selected" : "") + ">"
                     + escapeHtml(x.name || x.indicator_id)
@@ -50324,12 +50336,19 @@ function spuIndFormulaChangeKind(i, kind, which) {
     if (!list[i]) return;
     const prevId = list[i].t === "ind" ? list[i].id : "";
     const indTok = spuFormulaIndTokenFromKindKey(kind, prevId);
-    if (indTok) list[i] = indTok;
-    else if (kind === "op") list[i] = { t: "op", v: "/" };
+    if (indTok) {
+        /* Смена с prev-week на текущую неделю: self нельзя оставлять выбранным. */
+        const selfId = ((document.getElementById("spuIndId") || {}).value || "");
+        if (Number(indTok.week_offset) !== -1 && selfId && indTok.id === selfId) {
+            indTok.id = "";
+        }
+        list[i] = indTok;
+    } else if (kind === "op") list[i] = { t: "op", v: "/" };
     else if (kind === "num") list[i] = { t: "num", v: 100 };
     else if (kind === "lp") list[i] = { t: "lp", v: "(" };
     else if (kind === "rp") list[i] = { t: "rp", v: ")" };
     else list[i] = spuFormulaIndTokenNormalize({ t: "ind", id: prevId || "", value_kind: "fact", week_offset: 0 });
+    /* Перерисовка обновляет список показателей под новый вид источника. */
     renderSpuIndFormulaBox();
 }
 
