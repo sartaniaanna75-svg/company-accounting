@@ -8796,6 +8796,247 @@ class WtOpsFoundationTests(unittest.TestCase):
         )
 
 
+class WtOpsBatchPruneDeferTests(unittest.TestCase):
+    """
+    OPS batch: prune_record_meta один раз в конце пакета, не на каждом bump.
+    FakeConn / in-memory payload, без live БД и без Timeweb.
+    """
+
+    ADMIN_USER = {
+        "user_id": "user_admin",
+        "role": "admin",
+        "departments": ["shop", "summary"],
+        "permissions": {},
+    }
+
+    def setUp(self):
+        self._env_backup = dict(os.environ)
+        os.environ["DATABASE_URL"] = "postgresql://worktime:" + SECRET + "@127.0.0.1:5432/worktime"
+        os.environ["WT_PIN_PEPPER"] = "unit-pepper"
+        os.environ["WT_SCRYPT_N"] = "16"
+        os.environ["WT_OPS_ENABLED"] = "1"
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+        # Флаг отложенного prune не должен «протекать» между тестами.
+        try:
+            while wt_api._RECORD_META_PRUNE_DEFERRED.get():
+                wt_api._RECORD_META_PRUNE_DEFERRED.set(False)
+        except LookupError:
+            pass
+
+    def _payload_with_heavy_meta(self, live_n: int = 5100, orphan_n: int = 0):
+        """
+        Тяжёлая карта record_meta как в прод-тайм-ауте: много ЖИВЫХ путей (> soft-max).
+        Тогда prune не сжимает meta и полный обход на каждом bump дорог.
+        """
+        payload = json.loads(json.dumps(SAMPLE_APP))
+        facts = payload.setdefault("shopMetrics", {}).setdefault("facts", {})
+        meta = {}
+        for i in range(live_n):
+            key = f"live_{i}"
+            facts[key] = i
+            meta[f"shopMetrics.facts.{key}"] = {
+                "v": 1,
+                "updated_at": f"2024-06-01T00:00:{i % 60:02d}.000000+00:00",
+                "updated_by": "seed",
+            }
+        for i in range(orphan_n):
+            meta[f"shopMetrics.facts.orphan_{i}"] = {
+                "v": 1,
+                "updated_at": f"2019-01-01T00:00:{i % 60:02d}.000000+00:00",
+                "updated_by": "seed",
+            }
+        payload[wt_api.WT_RECORDS_KEY] = meta
+        return payload
+
+    def _ops_touch_live(self, n: int, payload: dict) -> list:
+        ops = []
+        for i in range(n):
+            path = f"shopMetrics.facts.live_{i}"
+            ops.append(
+                {
+                    "path": path,
+                    "expected_v": wt_api.record_version(payload, path),
+                    "value": 1000 + i,
+                }
+            )
+        return ops
+
+    def _apply_ops_eager_prune(self, payload, ops, user, atomic=True):
+        """Старое поведение: prune на каждом bump (цикл apply_state_op без defer)."""
+        results = []
+        next_payload = payload
+        for raw_op in ops:
+            applied, op_err = wt_api.apply_state_op(next_payload, raw_op, user)
+            path = wt_api.normalize_op_path(raw_op.get("path")) or str(raw_op.get("path") or "")
+            if op_err is not None:
+                if atomic:
+                    return None, [], op_err
+                results.append({"status": op_err.get("error") or "error", "path": path, **op_err})
+                continue
+            next_payload = applied if applied is not None else next_payload
+            results.append(
+                {
+                    "status": "saved",
+                    "path": path,
+                    "record_v": wt_api.record_version(next_payload, path),
+                }
+            )
+        return next_payload, results, None
+
+    def test_batch_prune_once_and_faster_than_eager(self):
+        import time
+
+        soft = wt_api.WT_RECORDS_SOFT_MAX
+        self.assertGreaterEqual(soft, 100)
+        # Живых > soft-max: prune не вытесняет, полный обход на каждом bump — узкое место.
+        live_total = soft + 200
+
+        for batch_n in (100, 200):
+            with self.subTest(batch_n=batch_n):
+                base = self._payload_with_heavy_meta(live_n=live_total, orphan_n=0)
+                self.assertGreater(len(base.get(wt_api.WT_RECORDS_KEY) or {}), 5000)
+                ops = self._ops_touch_live(batch_n, base)
+                user = self.ADMIN_USER
+
+                calls = {"n": 0}
+                real_prune = wt_api.prune_record_meta
+
+                def counting_prune(payload, meta):
+                    calls["n"] += 1
+                    return real_prune(payload, meta)
+
+                with patch.object(wt_api, "prune_record_meta", side_effect=counting_prune):
+                    t0 = time.perf_counter()
+                    nxt, results, err = wt_api.apply_state_ops_batch(
+                        json.loads(json.dumps(base)), ops, user, True
+                    )
+                    t_new = time.perf_counter() - t0
+                self.assertIsNone(err)
+                self.assertIsNotNone(nxt)
+                self.assertEqual(len(results), batch_n)
+                self.assertTrue(all(r.get("status") == "saved" for r in results))
+                # Один полный обход в конце пакета (не N раз).
+                self.assertEqual(calls["n"], 1, "prune должен вызываться один раз на batch")
+                for i in range(batch_n):
+                    self.assertEqual(nxt["shopMetrics"]["facts"][f"live_{i}"], 1000 + i)
+                    self.assertEqual(wt_api.record_version(nxt, f"shopMetrics.facts.live_{i}"), 2)
+                # Все живые пути сохранены (лимит не режет контроль).
+                meta_after = nxt.get(wt_api.WT_RECORDS_KEY) or {}
+                self.assertGreaterEqual(len(meta_after), live_total)
+                for i in range(live_total):
+                    self.assertIn(f"shopMetrics.facts.live_{i}", meta_after)
+
+                # «До»: eager prune на каждом apply_state_op.
+                calls_old = {"n": 0}
+
+                def counting_prune_old(payload, meta):
+                    calls_old["n"] += 1
+                    return real_prune(payload, meta)
+
+                with patch.object(wt_api, "prune_record_meta", side_effect=counting_prune_old):
+                    t1 = time.perf_counter()
+                    old_nxt, old_results, old_err = self._apply_ops_eager_prune(
+                        json.loads(json.dumps(base)), ops, user, True
+                    )
+                    t_old = time.perf_counter() - t1
+                self.assertIsNone(old_err)
+                self.assertGreaterEqual(calls_old["n"], batch_n)
+                # Итоговые значения и версии совпадают с отложенным prune.
+                for i in range(batch_n):
+                    path = f"shopMetrics.facts.live_{i}"
+                    self.assertEqual(
+                        old_nxt["shopMetrics"]["facts"][f"live_{i}"],
+                        nxt["shopMetrics"]["facts"][f"live_{i}"],
+                    )
+                    self.assertEqual(
+                        wt_api.record_version(old_nxt, path),
+                        wt_api.record_version(nxt, path),
+                    )
+                self.assertEqual(
+                    set(nxt.get(wt_api.WT_RECORDS_KEY) or {}),
+                    set(old_nxt.get(wt_api.WT_RECORDS_KEY) or {}),
+                )
+                # При meta > soft-max (все живые) отложенный prune заметно быстрее.
+                self.assertLess(
+                    t_new,
+                    t_old * 0.55,
+                    "batch=%s: new=%.3fs old=%.3fs prune_new=%s prune_old=%s"
+                    % (batch_n, t_new, t_old, calls["n"], calls_old["n"]),
+                )
+                print(
+                    "[ops-batch-prune] batch=%s new=%.3fs (prune=%s) old=%.3fs (prune=%s) speedup=%.1fx"
+                    % (batch_n, t_new, calls["n"], t_old, calls_old["n"], (t_old / t_new) if t_new else 0)
+                )
+
+    def test_single_op_still_prunes(self):
+        base = self._payload_with_heavy_meta(live_n=5100, orphan_n=0)
+        calls = {"n": 0}
+        real_prune = wt_api.prune_record_meta
+
+        def counting_prune(payload, meta):
+            calls["n"] += 1
+            return real_prune(payload, meta)
+
+        with patch.object(wt_api, "prune_record_meta", side_effect=counting_prune):
+            nxt, err = wt_api.apply_state_op(
+                base,
+                {"path": "shopMetrics.facts.live_0", "expected_v": 1, "value": 42},
+                self.ADMIN_USER,
+            )
+        self.assertIsNone(err)
+        self.assertEqual(nxt["shopMetrics"]["facts"]["live_0"], 42)
+        self.assertEqual(calls["n"], 1)
+        # Живые пути не вытеснены.
+        self.assertIn("shopMetrics.facts.live_100", nxt.get(wt_api.WT_RECORDS_KEY) or {})
+
+    def test_batch_conflict_409_atomic_no_partial(self):
+        base = self._payload_with_heavy_meta(live_n=5100, orphan_n=0)
+        ops = [
+            {"path": "shopMetrics.facts.live_0", "expected_v": 1, "value": 11},
+            {"path": "shopMetrics.facts.live_1", "expected_v": 99, "value": 22},  # conflict
+            {"path": "shopMetrics.facts.live_2", "expected_v": 1, "value": 33},
+        ]
+        nxt, results, err = wt_api.apply_state_ops_batch(base, ops, self.ADMIN_USER, True)
+        self.assertIsNone(nxt)
+        self.assertEqual(results, [])
+        self.assertIsNotNone(err)
+        self.assertEqual(err.get("error"), "conflict")
+        self.assertEqual(base["shopMetrics"]["facts"]["live_0"], 0)
+        self.assertFalse(wt_api._RECORD_META_PRUNE_DEFERRED.get())
+
+    def test_batch_delete_and_recreate_same_path(self):
+        """Удаление (null) и повторное создание в одном пакете — версии не сбрасываются mid-batch."""
+        base = self._payload_with_heavy_meta(live_n=5100, orphan_n=0)
+        path = "shopMetrics.facts.live_0"
+        v0 = wt_api.record_version(base, path)
+        ops = [
+            {"path": path, "expected_v": v0, "value": None},
+            {"path": path, "expected_v": v0 + 1, "value": 777},
+        ]
+        nxt, results, err = wt_api.apply_state_ops_batch(base, ops, self.ADMIN_USER, True)
+        self.assertIsNone(err, err)
+        self.assertEqual([r.get("status") for r in results], ["saved", "saved"])
+        self.assertEqual(nxt["shopMetrics"]["facts"]["live_0"], 777)
+        self.assertEqual(wt_api.record_version(nxt, path), v0 + 2)
+        self.assertIn(path, nxt.get(wt_api.WT_RECORDS_KEY) or {})
+
+    def test_batch_denies_spu_headcount_facts(self):
+        base = json.loads(json.dumps(SAMPLE_APP))
+        ops = [
+            {
+                "path": "management.spuHeadcountFacts",
+                "expected_v": 0,
+                "value": {"x": 1},
+            }
+        ]
+        nxt, results, err = wt_api.apply_state_ops_batch(base, ops, self.ADMIN_USER, True)
+        self.assertIsNone(nxt)
+        self.assertEqual(err.get("error"), "forbidden")
+
+
 class WtAccessUserOpsTests(unittest.TestCase):
     """Узкое сохранение прав: users.<user_id> через OPS. FakeConn, без live БД."""
 

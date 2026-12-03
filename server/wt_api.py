@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import hmac
 import json
@@ -3986,6 +3987,13 @@ WT_RECORDS_SOFT_MAX = 5000
 WT_RECORDS_TARGET = 4000
 
 
+# Внутри apply_state_ops_batch: не гонять полный prune на каждом bump —
+# один prune в конце пакета (см. _finalize_deferred_record_meta_prune).
+_RECORD_META_PRUNE_DEFERRED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "wt_record_meta_prune_deferred", default=False
+)
+
+
 def prune_record_meta(payload: dict, meta: dict) -> dict:
     """
     Сжимает _wt_records при переполнении.
@@ -4022,11 +4030,27 @@ def prune_record_meta(payload: dict, meta: dict) -> dict:
     return kept
 
 
+def _finalize_deferred_record_meta_prune(payload: dict) -> dict:
+    """Одноразовая очистка _wt_records после пакета OPS (payload уже exclusive)."""
+    if not isinstance(payload, dict):
+        return payload
+    meta = dict(records_map(payload))
+    pruned = prune_record_meta(payload, meta)
+    if pruned is meta:
+        return payload
+    payload[WT_RECORDS_KEY] = pruned
+    return payload
+
+
 def bump_record_meta(payload: dict, path: str, user_id: str, *, exclusive: bool = False) -> dict:
     """
     Поднимает record_v по path.
     exclusive=True — payload уже независимая копия (после set_path_value в OPS);
     полный _clone тогда не нужен. По умолчанию exclusive=False (PUT sync и пр.).
+
+    Полный prune_record_meta пропускается, пока активен флаг отложенной очистки
+    OPS batch (_RECORD_META_PRUNE_DEFERRED): тогда prune один раз в конце пакета.
+    Одиночный apply_state_op / PUT sync / прочие вызовы — prune как раньше.
     """
     if not isinstance(payload, dict):
         out: dict = {}
@@ -4043,7 +4067,8 @@ def bump_record_meta(payload: dict, path: str, user_id: str, *, exclusive: bool 
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "updated_by": str(user_id or "")[:120],
     }
-    meta = prune_record_meta(out, meta)
+    if not _RECORD_META_PRUNE_DEFERRED.get():
+        meta = prune_record_meta(out, meta)
     out[WT_RECORDS_KEY] = meta
     return out
 
@@ -6798,6 +6823,8 @@ def apply_state_ops_batch(
     atomic=True — все или ничего (первый конфликт/ошибка откатывает весь batch в памяти).
     atomic=False — независимые пути: успешные применяются, конфликты собираются в results.
     Возвращает (next_payload|None, results, fatal_error|None).
+
+    Полный prune_record_meta — один раз в конце успешного пакета (не на каждом bump).
     """
     if not isinstance(ops, list) or not ops:
         return None, [], {"error": "ops required", "message": "Нужен непустой список ops."}
@@ -6805,35 +6832,41 @@ def apply_state_ops_batch(
         return None, [], {"error": "too many ops", "message": "Не больше 200 операций за раз."}
     results: list[dict] = []
     next_payload = payload
-    for raw_op in ops:
-        if not isinstance(raw_op, dict):
-            err = {"error": "invalid op", "message": "Каждая операция должна быть объектом."}
-            if atomic:
-                return None, [], err
-            results.append({"status": "error", **err})
-            continue
-        applied, op_err = apply_state_op(next_payload, raw_op, user)
-        path = normalize_op_path(raw_op.get("path")) or str(raw_op.get("path") or "")
-        if op_err is not None:
-            row = {"status": op_err.get("error") or "error", "path": path, **op_err}
-            if atomic:
-                return None, [], op_err
-            results.append(row)
-            continue
-        next_payload = applied if applied is not None else next_payload
-        saved_row = {
-            "status": "saved",
-            "path": path,
-            "record_v": record_version(next_payload, path),
-            "value": ops_public_value(path, get_path_value(next_payload, path)),
-        }
-        bulk_items = _bulk_result_items(next_payload, path, raw_op.get("value"))
-        if bulk_items is not None:
-            saved_row["items"] = bulk_items
-        results.append(saved_row)
-    if atomic and any(r.get("status") != "saved" for r in results):
-        return None, results, {"error": "batch failed", "message": "Пакет не применён."}
-    return next_payload, results, None
+    defer_token = _RECORD_META_PRUNE_DEFERRED.set(True)
+    try:
+        for raw_op in ops:
+            if not isinstance(raw_op, dict):
+                err = {"error": "invalid op", "message": "Каждая операция должна быть объектом."}
+                if atomic:
+                    return None, [], err
+                results.append({"status": "error", **err})
+                continue
+            applied, op_err = apply_state_op(next_payload, raw_op, user)
+            path = normalize_op_path(raw_op.get("path")) or str(raw_op.get("path") or "")
+            if op_err is not None:
+                row = {"status": op_err.get("error") or "error", "path": path, **op_err}
+                if atomic:
+                    return None, [], op_err
+                results.append(row)
+                continue
+            next_payload = applied if applied is not None else next_payload
+            saved_row = {
+                "status": "saved",
+                "path": path,
+                "record_v": record_version(next_payload, path),
+                "value": ops_public_value(path, get_path_value(next_payload, path)),
+            }
+            bulk_items = _bulk_result_items(next_payload, path, raw_op.get("value"))
+            if bulk_items is not None:
+                saved_row["items"] = bulk_items
+            results.append(saved_row)
+        if atomic and any(r.get("status") != "saved" for r in results):
+            return None, results, {"error": "batch failed", "message": "Пакет не применён."}
+        if next_payload is not None and next_payload is not payload:
+            next_payload = _finalize_deferred_record_meta_prune(next_payload)
+        return next_payload, results, None
+    finally:
+        _RECORD_META_PRUNE_DEFERRED.reset(defer_token)
 
 
 def handle_post_state_op_batch(environ):
