@@ -65189,7 +65189,11 @@ function crItemsInQueue(queueId) {
     });
     if (queueId === "give") return crMergeByReturnId(byDisplay, crGiveJournal());
     if (queueId === "rebill") return crMergeByReturnId(byDisplay, crRebillJournal());
-    if (queueId === "driver") return crMergeByReturnId(byDisplay, crDriverJournal());
+    if (queueId === "driver") {
+        return crMergeByReturnId(byDisplay, crDriverJournal()).filter(function (it) {
+            return !it.found_at_client;
+        });
+    }
     if (queueId === "video") {
         const legacy = crFiltered().filter(function (it) { return crProcessStage(it) === "video"; });
         return crMergeByReturnId(byDisplay, legacy);
@@ -65495,8 +65499,9 @@ function crIsRecountAdj(it) {
 
 function crIsDriverCase(it) {
     if (!it) return false;
+    if (it.found_at_client) return false;
     if (crProcessStage(it) === "driver") return true;
-    if (it.charged_to_driver || it.found_at_client) return true;
+    if (it.charged_to_driver) return true;
     if (it.recount_result === "driver" && crProcessStage(it) !== "video") return true;
     if (crIsExtraAdj(it)) return false;
     if (crIsDriverAdj(it) && crProcessStage(it) !== "video" && crProcessStage(it) !== "recount" && crProcessStage(it) !== "give" && crProcessStage(it) !== "rebill") return true;
@@ -65863,11 +65868,14 @@ function crViewFilter(list, view, doneFn) {
 }
 
 function crDriverJournalView() {
-    const list = crItemsInQueue("driver");
     const v = crUi.driverView || "all";
+    /* Фильтр «Нашли у клиента» — единственный способ снова увидеть found-строки и снять галочку. */
+    if (v === "found") {
+        return crFiltered().filter(function (it) { return !!it.found_at_client; });
+    }
+    const list = crItemsInQueue("driver");
     if (v === "open") return list.filter(function (it) { return !it.charged_to_driver && !it.found_at_client; });
     if (v === "charged") return list.filter(function (it) { return !!it.charged_to_driver; });
-    if (v === "found") return list.filter(function (it) { return !!it.found_at_client; });
     return list;
 }
 
@@ -66475,6 +66483,23 @@ function crToggleDriver(id, on) {
     const it = crFind(id);
     if (!it || !crCanAct("driver")) return;
     if (on) {
+        if (it.found_at_client) {
+            it.found_at_client = false;
+            it.found_at_client_at = "";
+            it.found_at_client_by_user_id = "";
+            crPushHistory(it, "unfound_at_client", "cleared_for_charged_to_driver");
+        }
+        const fromStage = crProcessStage(it);
+        if (fromStage === "rebill" || fromStage === "closed") {
+            if (crMoveToStage(it, "driver")) {
+                if (it.recount_result === "rebill") it.recount_result = "driver";
+                crPushHistory(it, "stage", crStageName(fromStage) + " → " + crStageName(it.process_stage), {
+                    return_id: it.return_id,
+                    stage_from: fromStage,
+                    stage_to: it.process_stage
+                });
+            }
+        }
         const stamp = crStampComplete(it);
         it.charged_to_driver = true;
         it.charged_at = stamp.now;
@@ -68809,20 +68834,59 @@ function crMarkRebill(id) {
 function crToggleFoundClient(id, on) {
     const it = crFind(id);
     if (!it || !crCanAct("driver")) return;
-    it.found_at_client = !!on;
     let okMsg = "";
     if (on) {
-        const stamp = crStampComplete(it);
-        it.found_at_client_at = stamp.now;
-        it.found_at_client_by_user_id = stamp.uid;
+        if (it.charged_to_driver) {
+            if (!confirm("Снять отметку «Пробито» и направить в «Перебить» как «Товар нашли у клиента»?")) return;
+            it.charged_to_driver = false;
+            it.charged_at = "";
+            it.charged_by_user_id = "";
+            crPushHistory(it, "uncharged_to_driver", "cleared_for_found_at_client");
+        }
+        const fromStage = crProcessStage(it);
+        const now = new Date().toISOString();
+        const uid = currentAuthUserId() || "";
+        it.found_at_client = true;
+        it.found_at_client_at = now;
+        it.found_at_client_by_user_id = uid;
         crPushHistory(it, "found_at_client", "");
-        okMsg = "Отмечено: товар нашли у клиента. Позиция осталась в «На водителя».";
+        /* Невыполненная позиция «Перебить»: без rebilled и без даты выполнения. */
+        it.rebilled = false;
+        it.rebilled_at = "";
+        it.rebilled_by_user_id = "";
+        it.rebilled_date = "";
+        if (fromStage !== "rebill") {
+            if (crMoveToStage(it, "rebill")) {
+                it.recount_result = "rebill";
+                crPushHistory(it, "stage", crStageName(fromStage) + " → " + crStageName(it.process_stage), {
+                    return_id: it.return_id,
+                    stage_from: fromStage,
+                    stage_to: it.process_stage
+                });
+            }
+        } else if (it.recount_result !== "rebill") {
+            it.recount_result = "rebill";
+        }
+        crRefreshCompleted(it);
+        okMsg = "Отмечено: товар нашли у клиента. Направлено в «Перебить».";
     } else {
+        const fromStage = crProcessStage(it);
+        it.found_at_client = false;
         it.found_at_client_at = "";
         it.found_at_client_by_user_id = "";
-        crRefreshCompleted(it);
         crPushHistory(it, "unfound_at_client", "");
-        okMsg = "Снято: нашли у клиента.";
+        if ((fromStage === "rebill" || fromStage === "closed") && !it.charged_to_driver) {
+            if (crMoveToStage(it, "driver")) {
+                if (it.recount_result === "rebill") it.recount_result = "driver";
+                crPushHistory(it, "stage", crStageName(fromStage) + " → " + crStageName(it.process_stage), {
+                    return_id: it.return_id,
+                    stage_from: fromStage,
+                    stage_to: it.process_stage
+                });
+            }
+        }
+        crRefreshCompleted(it);
+        okMsg = "Снято: нашли у клиента. Позиция возвращена в «На водителя».";
     }
     crPersistAfterLocalEdit(okMsg);
 }
@@ -69027,6 +69091,14 @@ function verifyCrSignedFinance() {
     }
     if (crItemDisplayQueueId(moved) !== "rebill") {
         console.warn("После смены этапа позиция должна попадать во вкладку нового этапа");
+    }
+    const foundCase = { return_id: "ret_found_case", process_stage: "driver", found_at_client: true, charged_to_driver: false };
+    if (crIsDriverCase(foundCase)) {
+        console.warn("found_at_client не должен удерживать позицию как driver-case");
+    }
+    const chargedCase = { return_id: "ret_charged_case", process_stage: "driver", charged_to_driver: true, found_at_client: false };
+    if (!crIsDriverCase(chargedCase)) {
+        console.warn("charged_to_driver должен оставаться driver-case");
     }
 }
 
