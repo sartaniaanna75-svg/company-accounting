@@ -52,7 +52,7 @@ assert(/#territoryReturns \.cr-head,[\s\S]*?#territoryOrderStrikes \.cr-head \{[
 assert(APP.indexOf("#territoryReturns.section.active") === -1, "returns section height lock removed");
 assert(APP.indexOf("#territoryOrderStrikes.section.active") === -1, "strikes section height lock removed");
 assert(APP.indexOf("height: calc(100vh - 108px)") === -1, "no workspace height lock");
-assert(!/#territoryReturns \.cr-wrap,[\s\S]*?#territoryOrderStrikes \.cr-wrap \{[\s\S]*?max-height:\s*none/.test(APP), "shared wrap max-height restored");
+assert(/#territoryReturns \.cr-wrap,[\s\S]*?#territoryOrderStrikes \.cr-wrap \{[\s\S]*?max-height:\s*none/.test(APP), "returns and strikes wrap grow with page");
 assert(APP.indexOf("        .cr-wrap { overflow: auto; max-height: calc(100vh - 250px);") !== -1, "shared wrap keeps table scroll");
 assert(/#territoryOrderStrikes \.cr-filter-row \{[\s\S]*?display:\s*flex[\s\S]*?flex-wrap:\s*wrap[\s\S]*?width:\s*max-content/.test(APP), "strikes filters compact row");
 assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("osOnFilter(\\'dateFrom\\'") !== -1, "date from filter handler unchanged");
