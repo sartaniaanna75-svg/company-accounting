@@ -48,9 +48,12 @@ assert(extractFn(APP, "osSetPicker").indexOf("osCanEdit()") !== -1, "picker edit
 assert(extractFn(APP, "osDeleteStrike").indexOf("osCanEdit()") !== -1, "delete requires edit right");
 assert(APP.indexOf("#territoryReturns .cr-head,") !== -1, "returns sticky head scoped");
 assert(APP.indexOf("#territoryOrderStrikes .cr-head") !== -1, "strikes sticky head scoped");
-assert(/#territoryReturns \.cr-head,[\s\S]*?#territoryOrderStrikes \.cr-head \{[\s\S]*?position:\s*sticky[\s\S]*?top:\s*0;[\s\S]*?z-index:\s*30/.test(APP), "sticky action heads");
-assert(/#territoryReturns\.section\.active,[\s\S]*?#territoryOrderStrikes\.section\.active \{[\s\S]*?overflow:\s*hidden/.test(APP), "journal sections keep page from scrolling under head");
-assert(/#territoryReturns \.cr-wrap,[\s\S]*?#territoryOrderStrikes \.cr-wrap \{[\s\S]*?max-height:\s*none/.test(APP), "scoped wrap fills remaining height");
+assert(/#territoryReturns \.cr-head,[\s\S]*?#territoryOrderStrikes \.cr-head \{[\s\S]*?position:\s*sticky[\s\S]*?top:\s*68px;[\s\S]*?z-index:\s*30/.test(APP), "sticky action heads below topbar");
+assert(APP.indexOf("#territoryReturns.section.active") === -1, "returns section height lock removed");
+assert(APP.indexOf("#territoryOrderStrikes.section.active") === -1, "strikes section height lock removed");
+assert(APP.indexOf("height: calc(100vh - 108px)") === -1, "no workspace height lock");
+assert(!/#territoryReturns \.cr-wrap,[\s\S]*?#territoryOrderStrikes \.cr-wrap \{[\s\S]*?max-height:\s*none/.test(APP), "shared wrap max-height restored");
+assert(APP.indexOf("        .cr-wrap { overflow: auto; max-height: calc(100vh - 250px);") !== -1, "shared wrap keeps table scroll");
 assert(/#territoryOrderStrikes \.cr-filter-row \{[\s\S]*?display:\s*flex[\s\S]*?flex-wrap:\s*wrap[\s\S]*?width:\s*max-content/.test(APP), "strikes filters compact row");
 assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("osOnFilter(\\'dateFrom\\'") !== -1, "date from filter handler unchanged");
 assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("osOnFilter(\\'dateTo\\'") !== -1, "date to filter handler unchanged");
