@@ -4427,6 +4427,66 @@
             gap: 6px;
             align-items: end;
         }
+        .os-stock-pos { color: #b91c1c; font-weight: 700; }
+        .os-session-note { margin: 0 0 8px; }
+        #territoryReturns .cr-head,
+        #territoryOrderStrikes .cr-head {
+            position: sticky;
+            top: 0;
+            z-index: 30;
+            background: var(--bg);
+            padding: 4px 0 8px;
+        }
+        #territoryReturns.section.active,
+        #territoryOrderStrikes.section.active {
+            display: flex;
+            flex-direction: column;
+            height: calc(100vh - 108px);
+            overflow: hidden;
+        }
+        #territoryReturns .cr-page,
+        #territoryOrderStrikes .cr-page {
+            flex: 1 1 auto;
+            min-height: 0;
+            height: 100%;
+        }
+        #territoryReturns .cr-wrap,
+        #territoryOrderStrikes .cr-wrap {
+            flex: 1 1 auto;
+            min-height: 180px;
+            max-height: none;
+        }
+        #territoryOrderStrikes .cr-tab {
+            background: #f8fafc;
+            color: #1f2937;
+            border-color: #e5e7eb;
+        }
+        #territoryOrderStrikes .cr-tab.on {
+            background: #2563eb;
+            color: #fff;
+            border-color: #1d4ed8;
+        }
+        #territoryOrderStrikes .os-head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+        #territoryOrderStrikes .cr-filters {
+            width: max-content;
+            max-width: 100%;
+        }
+        #territoryOrderStrikes .cr-filter-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-end;
+            gap: 8px;
+            width: max-content;
+            max-width: 100%;
+        }
+        #territoryOrderStrikes .cr-filters label {
+            flex: 0 0 auto;
+            width: auto;
+        }
+        #territoryOrderStrikes .cr-filters input[type="date"],
+        #territoryOrderStrikes .cr-filters select {
+            width: auto;
+        }
         .cr-draft-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
         .cr-draft-field > span {
             font-size: 10px; color: var(--muted); line-height: 1.2;
@@ -4808,6 +4868,9 @@
         <div class="menu-title" data-for="territoryMetricsHub">Метрики территории</div>
         <button type="button" class="nav-btn" data-for="territoryMetricsHub" data-section="territoryReturns" data-hub="returns" onclick="setTerritoryMetricsHub('returns')">
             Возвраты от покупателей
+        </button>
+        <button type="button" class="nav-btn" data-for="territoryMetricsHub" data-section="territoryOrderStrikes" data-hub="strikes" onclick="setTerritoryMetricsHub('strikes')">
+            Вычерки по заявкам
         </button>
         <button type="button" class="nav-btn" data-for="territoryMetricsHub" data-section="territoryMetrics" data-hub="office" onclick="setTerritoryMetricsHub('office')">
             Офис
@@ -5300,6 +5363,10 @@
             ================================================== -->
             <section id="territoryReturns" class="section">
                 <div id="territoryReturnsRoot"></div>
+            </section>
+
+            <section id="territoryOrderStrikes" class="section">
+                <div id="territoryOrderStrikesRoot"></div>
             </section>
 
 
@@ -6364,6 +6431,9 @@
 </div>
 <div id="crModalBack" class="rev-modal-back" onclick="if (event.target === this) closeCrModal()">
     <div class="rev-modal cr-modal" id="crModal" role="dialog" aria-modal="true"></div>
+</div>
+<div id="osModalBack" class="rev-modal-back" onclick="if (event.target === this) osCloseModal()">
+    <div class="rev-modal cr-modal" id="osModal" role="dialog" aria-modal="true"></div>
 </div>
 <div id="shopKpiPrintSheet" class="kpi-print-sheet" aria-hidden="true"></div>
 
@@ -9134,7 +9204,10 @@ const ACCESS_PERM_KEYS = [
     { key: "customerReturnsRecount", label: "Возвраты · пересчёт" },
     { key: "customerReturnsGive", label: "Возвраты · отдать" },
     { key: "customerReturnsRebill", label: "Возвраты · перебить" },
-    { key: "customerReturnsDriver", label: "Возвраты · на водителя" }
+    { key: "customerReturnsDriver", label: "Возвраты · на водителя" },
+    { key: "orderStrikes", label: "Вычерки · просмотр журнала" },
+    { key: "orderStrikesEdit", label: "Вычерки · внесение" },
+    { key: "orderStrikesStock", label: "Вычерки · загрузка остатков" }
 ];
 
 function accessRoleTemplate(role, legacy) {
@@ -9966,7 +10039,8 @@ function enterAsUser(user, code) {
         setCurrentWorkspace(host);
         applyLegacyRolesFromUser(user, host.code);
         selectedMonth = currentMonthValue();
-        if (!TERRITORY_METRICS_HUB.some(function (s) { return s.id === territoryMetricsHubId; })) {
+        if (territoryMetricsHubId !== "strikes"
+            && !TERRITORY_METRICS_HUB.some(function (s) { return s.id === territoryMetricsHubId; })) {
             territoryMetricsHubId = "office";
         }
         currentSection = "territoryMetrics";
@@ -10915,6 +10989,7 @@ function createDefaultData() {
         fleetVehicles: { items: [] },
         orgStructure: { nodes: [], leadership: [] },
         customerReturns: { items: [], vehicles: [], adjustments: [] },
+        orderStrikes: { items: [] },
         workspaces: DEPT_DEFAULTS.map(function (d) {
             return createWorkspace(d.name, "", "dept", d.code);
         }).concat([createWorkspace(SUMMARY_DEFAULT.name, "", "summary", SUMMARY_DEFAULT.code)]),
@@ -11678,6 +11753,7 @@ function migrateAppData(data) {
     restoreCanonicalPins(data);
     migrateAppUsers(data);
     try { ensureCustomerReturns(data); } catch (crErr) { console.error(crErr); }
+    try { if (typeof ensureOrderStrikes === "function") ensureOrderStrikes(data); } catch (osErr) { console.error(osErr); }
     try { ensureFleetVehicles(data); } catch (fvErr) { console.error(fvErr); }
     try { ensureOrgStructure(data); } catch (orgErr) { console.error(orgErr); }
     try { ensurePositionCatalog(data); } catch (posErr) { console.error(posErr); }
@@ -12203,6 +12279,9 @@ function buildStaffPutPayload() {
     }
     if (userHasPerm("orgStructure", "edit") && appData.orgStructure) out.orgStructure = appData.orgStructure;
     if (userHasPerm("customerReturns", "edit") && appData.customerReturns) out.customerReturns = appData.customerReturns;
+    if ((userHasPerm("orderStrikesEdit", "edit") || userHasPerm("orderStrikesStock", "edit")) && appData.orderStrikes) {
+        out.orderStrikes = appData.orderStrikes;
+    }
     const mgmt = appData && appData.management;
     if (mgmt && typeof mgmt === "object") {
         const slice = {};
@@ -13076,6 +13155,7 @@ const WT_DOMAIN_TRACKED_TOPS = {
     deptRevisions: 1,
     orgStructure: 1,
     customerReturns: 1,
+    orderStrikes: 1,
     management: 1,
     workspaces: 1,
     users: 1,
@@ -13193,6 +13273,27 @@ function wtCollectChangedLeaves(baseRoot, draftRoot) {
             });
             return;
         }
+        if (path === "orderStrikes.items") {
+            const leftList = Array.isArray(left) ? left : [];
+            const rightList = Array.isArray(right) ? right : [];
+            const ids = {};
+            leftList.concat(rightList).forEach(function (row) {
+                if (row && row.strike_id != null && row.strike_id !== "") ids[String(row.strike_id)] = 1;
+            });
+            Object.keys(ids).forEach(function (sid) {
+                let lrow = null;
+                let rrow = null;
+                for (let i = 0; i < leftList.length; i++) {
+                    if (leftList[i] && String(leftList[i].strike_id) === sid) { lrow = leftList[i]; break; }
+                }
+                for (let i = 0; i < rightList.length; i++) {
+                    if (rightList[i] && String(rightList[i].strike_id) === sid) { rrow = rightList[i]; break; }
+                }
+                if (wtJsonCanonEqual(lrow, rrow)) return;
+                out.push({ path: path + "." + sid, value: rrow === undefined ? null : rrow });
+            });
+            return;
+        }
         // vacationPlans.<year> — массив записей; лист = одна запись по vacation_plan_id.
         const vplanParts = path.split(".");
         if (vplanParts.length === 2 && vplanParts[0] === "vacationPlans") {
@@ -13288,6 +13389,11 @@ function wtDomainWriterApplyBatchLocal(results) {
                 }
             }
             if (row.record_v != null) wtSetLocalRecordMeta(row.path, row.record_v);
+            if (row.items && row.items.length) {
+                row.items.forEach(function (item) {
+                    if (item && item.path && item.record_v != null) wtSetLocalRecordMeta(item.path, item.record_v);
+                });
+            }
             if (wtLastLoadedPayload) {
                 // База для следующего diff — то, что сервер подтвердил. Отдельная копия: общий с appData
                 // объект менялся бы вместе с черновиком, и следующая правка списка не попала бы в diff.
@@ -13950,6 +14056,7 @@ function wtOpsFetchWithTimeout(url, opts) {
  */
 const WT_KEYED_LIST_PATHS = {
     "customerReturns.items": "return_id",
+    "orderStrikes.items": "strike_id",
     "shopRevision.groups": "id",
     "shopRevision.folders": "id",
     "financeRec.operations": "finance_operation_id",
@@ -14111,6 +14218,7 @@ function wtConflictBackupSave(path, label, value) {
 
 function wtKeyedListConflictLabel(path) {
     if (path === "customerReturns.items") return "Возвраты";
+    if (path === "orderStrikes.items") return "Вычерки по заявкам";
     if (path === "shopRevision.groups") return "Ревизия — группы";
     if (path === "shopRevision.folders") return "Ревизия — подпапки";
     if (path === "financeRec.operations") return "Финконтроль — операции";
@@ -14192,6 +14300,9 @@ function wtKeyedListResolveConflict(c) {
             if (!wtLastLoadedPayload[WT_RECORDS_KEY]) wtLastLoadedPayload[WT_RECORDS_KEY] = {};
             wtLastLoadedPayload[WT_RECORDS_KEY][path] = { v: Number(c.server_v) || 0, updated_at: new Date().toISOString() };
         }
+    }
+    if (path === "orderStrikes.items" && typeof osSoftKeepJournalAfterMerge === "function") {
+        res.merged = osSoftKeepJournalAfterMerge(base, local, server, res.merged);
     }
     wtSetByPath(appData, path, res.merged);
     if (wtJsonCanonEqual(res.merged, server)) {
@@ -14681,6 +14792,30 @@ function wtGetByPath(root, path) {
             i += 2;
             continue;
         }
+        // orderStrikes.items.<strike_id>
+        if (
+            parts[i] === "items"
+            && i >= 1
+            && parts[i - 1] === "orderStrikes"
+            && !Array.isArray(cur)
+            && Array.isArray(cur.items)
+            && i + 1 < parts.length
+        ) {
+            if (String(parts[i + 1]) === "$bulk") return undefined;
+            const sid = String(parts[i + 1]);
+            let strike = null;
+            for (let j = 0; j < cur.items.length; j++) {
+                const row = cur.items[j];
+                if (row && String(row.strike_id) === sid) {
+                    strike = row;
+                    break;
+                }
+            }
+            if (!strike) return undefined;
+            cur = strike;
+            i += 2;
+            continue;
+        }
         // vacationPlans.<year>.<vacation_plan_id>.…
         if (
             parts[i] === "vacationPlans"
@@ -14825,6 +14960,31 @@ function wtSetByPath(root, path, value) {
         const leafU = parts[parts.length - 1];
         if (value === undefined || value === null) delete curU[leafU];
         else curU[leafU] = value;
+        return root;
+    }
+    if (parts[0] === "orderStrikes" && parts.length >= 3 && parts[1] === "items") {
+        if (String(parts[2]) === "$bulk") return root;
+        if (!root.orderStrikes || typeof root.orderStrikes !== "object") root.orderStrikes = { items: [] };
+        if (!Array.isArray(root.orderStrikes.items)) root.orderStrikes.items = [];
+        const sid = String(parts[2]);
+        let sIdx = -1;
+        for (let j = 0; j < root.orderStrikes.items.length; j++) {
+            const row = root.orderStrikes.items[j];
+            if (row && String(row.strike_id) === sid) { sIdx = j; break; }
+        }
+        if (parts.length === 3) {
+            if (value === undefined || value === null) {
+                if (sIdx >= 0) root.orderStrikes.items.splice(sIdx, 1);
+                return root;
+            }
+            if (value && typeof value === "object") {
+                const cloned = typeof wtCloneJson === "function" ? wtCloneJson(value) : value;
+                if (cloned.strike_id == null) cloned.strike_id = sid;
+                if (sIdx >= 0) root.orderStrikes.items[sIdx] = cloned;
+                else root.orderStrikes.items.push(cloned);
+            }
+            return root;
+        }
         return root;
     }
     // vacationPlans.<year>.<vacation_plan_id>[.…] — год остаётся массивом.
@@ -15714,6 +15874,9 @@ function wtSoftMergePreferServer(server, draft, dirty, path) {
                 if (merged && merged.ok && Array.isArray(merged.merged)) {
                     // Политика mine/siblings/keyedKeep без изменений; только одноразовый warn на both_changed.
                     try { wtSoftNotifyBothChanged(path, merged.conflicts); } catch (errBoth) {}
+                    if (path === "orderStrikes.items" && typeof osSoftKeepJournalAfterMerge === "function") {
+                        return osSoftKeepJournalAfterMerge(baseList, draft, server, merged.merged);
+                    }
                     return merged.merged;
                 }
                 if (merged && merged.unkeyed) {
@@ -18476,6 +18639,7 @@ function saveSession() {
 
 function leaveWorkspace() {
     try { wtSoftPollStop(); } catch (err) {}
+    try { if (typeof osClearSessionMemory === "function") osClearSessionMemory(); } catch (osClr) {}
     /* Черновик в appData не трогаем: после смены сессии/mismatch merge при следующем входе. */
     const preserveDraft = !!(wtSessionIdentityMismatch || wtKeepUnsavedDraft);
     setCurrentWorkspace(null);
@@ -19641,6 +19805,7 @@ function allowedSections() {
         const list = ["territoryMetrics"];
         if (typeof canViewCustomerReturns === "function" && canViewCustomerReturns()) list.push("territoryReturns");
         else if (isAppAdmin() || userHasPerm("metrics", "view") || userHasPerm("customerReturns", "view")) list.push("territoryReturns");
+        if (typeof osCanAccess === "function" && osCanAccess()) list.push("territoryOrderStrikes");
         if (isAppAdmin() || canEditShopMetricCatalog()) list.push("metricCatalog");
         return list;
     }
@@ -19770,6 +19935,7 @@ function sectionTitle(id) {
         metricCatalog: (isTerritoryMetricsMode() || isCompanyWideCatalogMode()) ? "Справочник метрик" : "Метрики",
         territoryMetrics: "Метрики территории",
         territoryReturns: "Возвраты по покупателям",
+        territoryOrderStrikes: "Вычерки по заявкам",
         deptMetrics: "Метрики — " + (workspace() ? officialName(workspace()) : ""),
         management: "Панель управления",
         "management-panel": "Настройка панели",
@@ -19884,7 +20050,7 @@ function showSection(id, button) {
     const monthBar = document.querySelector(".month-bar");
     if (monthBar) monthBar.style.display = (isMgmtNavSection(id) || isOrgNavSection(id)
         || (typeof isFrNavSection === "function" && isFrNavSection(id)) || id === "territoryReturns"
-        || id === "salary-vacation-plan") ? "none" : "";
+        || id === "territoryOrderStrikes" || id === "salary-vacation-plan") ? "none" : "";
     if (id === "territoryReturns" && typeof crCanSeeTab === "function") {
         try { if (crUi && crCanSeeTab("all")) crUi.tab = "all"; } catch (err) { console.error(err); }
     }
@@ -19898,7 +20064,8 @@ function showSection(id, button) {
                 && navItemStableId(btn) === String(currentCustomNavItemId || "");
         } else if (hub) {
             on = visible && ((hub === "returns" && id === "territoryReturns")
-                || (hub !== "returns" && id === "territoryMetrics" && hub === String(territoryMetricsHubId || "")));
+                || (hub === "strikes" && id === "territoryOrderStrikes")
+                || (hub !== "returns" && hub !== "strikes" && id === "territoryMetrics" && hub === String(territoryMetricsHubId || "")));
         } else {
             on = visible && btn.getAttribute("data-section") === id;
         }
@@ -19951,6 +20118,7 @@ function showSection(id, button) {
     if (id === "deptMetrics") runSection(renderDeptMetrics);
     if (id === "territoryMetrics") runSection(renderTerritoryMetrics);
     if (id === "territoryReturns") runSection(renderTerritoryReturns);
+    if (id === "territoryOrderStrikes") runSection(renderTerritoryOrderStrikes);
     if (id === "management") runSection(renderManagement);
     if (isMgmtNavSection(id)) runSection(renderManagement);
     if (isOrgNavSection(id)) runSection(renderOrgStructure);
@@ -20012,6 +20180,7 @@ function refreshAll() {
     if (currentSection === "deptMetrics") run(renderDeptMetrics);
     if (currentSection === "territoryMetrics") run(renderTerritoryMetrics);
     if (currentSection === "territoryReturns") run(renderTerritoryReturns);
+    if (currentSection === "territoryOrderStrikes") run(renderTerritoryOrderStrikes);
     if (isDeptWorkSection(currentSection)) run(renderDeptWorkMetrics);
     if (isMgmtNavSection(currentSection)) run(renderManagement);
     if (isOrgNavSection(currentSection)) run(renderOrgStructure);
@@ -40879,7 +41048,7 @@ function currentTerritoryMetricsHub() {
         }
     }
     let id = String(territoryMetricsHubId || "");
-    if (id === "returns") id = "office";
+    if (id === "returns" || id === "strikes") id = "office";
     if (!TERRITORY_METRICS_HUB.some(function (s) { return s.id === id; })) {
         id = defaultTerritoryMetricsHubId();
         if (isTerritoryMetricsMode()) territoryMetricsHubId = id;
@@ -41027,6 +41196,15 @@ function setTerritoryMetricsHub(id) {
         syncTerritoryMetricsHubNav("returns");
         return;
     }
+    if (id === "strikes") {
+        if (typeof osCanAccess !== "function" || !osCanAccess()) return;
+        territoryMetricsHubId = "strikes";
+        saveSession();
+        if (currentSection !== "territoryOrderStrikes") showSection("territoryOrderStrikes");
+        else if (typeof renderTerritoryOrderStrikes === "function") renderTerritoryOrderStrikes();
+        syncTerritoryMetricsHubNav("strikes");
+        return;
+    }
     if (!TERRITORY_METRICS_HUB.some(function (s) { return s.id === id; })) return;
     territoryMetricsHubId = id;
     saveSession();
@@ -41102,6 +41280,10 @@ function renderTerritoryMetrics() {
     if (!section) return;
     if (isTerritoryMetricsMode() && territoryMetricsHubId === "returns") {
         showSection("territoryReturns");
+        return;
+    }
+    if (isTerritoryMetricsMode() && territoryMetricsHubId === "strikes") {
+        showSection("territoryOrderStrikes");
         return;
     }
     const spec = currentTerritoryMetricsHub();
@@ -44366,6 +44548,10 @@ function saveAccessUser(userId) {
     ACCESS_PERM_KEYS.forEach(function (p) {
         const el = document.getElementById("accessPerm_" + p.key);
         if (p.key === "salary") return;
+        if (p.key === "orderStrikes") {
+            permissions[p.key] = el && el.checked ? "view" : "none";
+            return;
+        }
         permissions[p.key] = el && el.checked ? "edit" : "none";
     });
     if (permissions.salaryCalc === "edit") permissions.salary = "edit";
@@ -69162,6 +69348,7 @@ function init() {
         if (event.key === "Escape") {
             closeSidebar();
             if (typeof closeCrModal === "function") closeCrModal();
+            if (typeof osCloseModal === "function") osCloseModal();
         }
     });
     try {
@@ -69183,6 +69370,1069 @@ function init() {
         const subtitle = document.getElementById("loginSubtitle");
         if (subtitle) subtitle.textContent = "Ошибка загрузки приложения. Обновите страницу.";
     }
+}
+
+/* ============================================================
+   ВЫЧЕРКИ ПО ЗАЯВКАМ — фаза B: журнал и подтверждённые остатки.
+   Полная ведомость 1С остаётся только в памяти текущей сессии.
+============================================================ */
+const OS_OPS_BULK_PATH = "orderStrikes.items.$bulk";
+const OS_OPS_BULK_MAX_ITEMS = 500;
+let osDraftLines = [];
+let osDraftSeq = 1;
+let osCommitBusy = false;
+let osStockLoadBusy = false;
+let osRowEditBusy = false;
+let osMemStockByDate = {};
+let osUi = { view: "in_stock", dateFrom: "", dateTo: "", picker: "" };
+
+function ensureOrderStrikes(data) {
+    const root = data || appData;
+    if (!root || typeof root !== "object") return null;
+    if (!root.orderStrikes || typeof root.orderStrikes !== "object") {
+        root.orderStrikes = { items: [] };
+    }
+    if (!Array.isArray(root.orderStrikes.items)) root.orderStrikes.items = [];
+    return root.orderStrikes;
+}
+
+function osJournalItems() {
+    const store = ensureOrderStrikes(appData);
+    return store && Array.isArray(store.items) ? store.items : [];
+}
+
+function osUserInTerritory() {
+    if (typeof isAppAdmin === "function" && isAppAdmin()) return true;
+    const u = typeof currentAuthUser === "function" ? currentAuthUser() : null;
+    const depts = (u && Array.isArray(u.departments)) ? u.departments : [];
+    return depts.indexOf("office") !== -1 || depts.indexOf("warehouse") !== -1 || depts.indexOf("drivers") !== -1;
+}
+
+function osCanView() {
+    if (!osUserInTerritory()) return false;
+    if (typeof isAppAdmin === "function" && isAppAdmin()) return true;
+    return (typeof userHasPerm === "function" && (
+        userHasPerm("orderStrikes", "view")
+        || userHasPerm("orderStrikesEdit", "view")
+        || userHasPerm("orderStrikesStock", "view")
+    ));
+}
+
+function osCanEdit() {
+    if (!osUserInTerritory()) return false;
+    if (typeof isAppAdmin === "function" && isAppAdmin()) return true;
+    return typeof userHasPerm === "function" && userHasPerm("orderStrikesEdit", "edit");
+}
+
+function osCanStock() {
+    if (!osUserInTerritory()) return false;
+    if (typeof isAppAdmin === "function" && isAppAdmin()) return true;
+    return typeof userHasPerm === "function" && userHasPerm("orderStrikesStock", "edit");
+}
+
+function osCanAccess() {
+    return osCanView();
+}
+
+function osClearSessionMemory() {
+    osMemStockByDate = {};
+    osDraftLines = [];
+    osDraftSeq = 1;
+    osCommitBusy = false;
+    osStockLoadBusy = false;
+    osRowEditBusy = false;
+    osUi = { view: "in_stock", dateFrom: "", dateTo: "", picker: "" };
+    try { osCloseModal(); } catch (err) {}
+    const root = document.getElementById("territoryOrderStrikesRoot");
+    if (root) root.innerHTML = "";
+}
+
+function osProductKey(name) {
+    return String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function osStockNameKey(name) {
+    return String(name || "").replace(/\s+/g, " ").trim();
+}
+
+function osLooksLikeQty(raw) {
+    return typeof crLooksLikeQty === "function" && crLooksLikeQty(raw);
+}
+
+function osIsPasteHeaderLine(line) {
+    const s = String(line || "").toLowerCase();
+    return s.indexOf("номенклатура") !== -1
+        && (s.indexOf("количество") !== -1 || s.indexOf("кол-во") !== -1 || s.indexOf("цена") !== -1);
+}
+
+function osMapParsedNums(name, nums) {
+    const title = String(name || "").replace(/\s+/g, " ").trim();
+    if (!title) return { error: "empty" };
+    if (!nums || !nums.length) return { name: title, qty: 0, amount: null };
+    if (nums.length === 1) return { name: title, qty: crParseQty(nums[0], 0), amount: null };
+    if (nums.length === 2) {
+        return { name: title, qty: crParseQty(nums[0], 0), amount: crParseQty(nums[1], 0) };
+    }
+    if (nums.length === 3) {
+        return { name: title, qty: crParseQty(nums[0], 0), amount: crParseQty(nums[2], 0) };
+    }
+    return { error: "ambiguous" };
+}
+
+function osParseProductQtyLine(line) {
+    line = String(line || "").replace(/\r/g, "").replace(/[\u00a0\u202f\u2007\u2009\u2008\u2002\u2003]/g, " ").trim();
+    if (!line) return null;
+    if (osIsPasteHeaderLine(line)) return { skip: true };
+    if (line.indexOf("\t") >= 0 || line.indexOf("|") >= 0) {
+        const cells = line.split(/\t|\|/).map(function (s) { return String(s || "").trim(); });
+        while (cells.length && !cells[cells.length - 1]) cells.pop();
+        const name = cells[0] || "";
+        if (!name) return { error: "ambiguous" };
+        const rest = cells.slice(1).filter(Boolean);
+        if (!rest.length) return osMapParsedNums(name, []);
+        if (rest.some(function (cell) { return !osLooksLikeQty(cell); })) return { error: "ambiguous" };
+        return osMapParsedNums(name, rest);
+    }
+    const tokens = line.split(/\s+/).filter(Boolean);
+    const nums = [];
+    while (tokens.length && nums.length < 4 && osLooksLikeQty(tokens[tokens.length - 1])) {
+        nums.unshift(tokens.pop());
+    }
+    if (nums.length >= 4) return { error: "ambiguous" };
+    return osMapParsedNums(tokens.join(" "), nums);
+}
+
+function osParsePasteBlock(text) {
+    const rows = [];
+    const lines = String(text || "").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        const parsed = osParseProductQtyLine(lines[i]);
+        if (!parsed) continue;
+        if (parsed.skip) continue;
+        if (parsed.error) {
+            return { ok: false, rows: [], error: "Неоднозначная строка вставки. Нужны колонки: номенклатура, количество и при необходимости цена и сумма." };
+        }
+        rows.push(parsed);
+    }
+    if (!rows.length) return { ok: false, rows: [], error: "Не удалось разобрать вставку." };
+    return { ok: true, rows: rows, error: "" };
+}
+
+function osEmptyDraftLine() {
+    osDraftSeq += 1;
+    return {
+        key: "osln" + osDraftSeq,
+        product_name: "",
+        qty: 0,
+        amount: null,
+        picker_employee_id: "",
+        selected: false
+    };
+}
+
+function osNextAsOfDate(requestDate) {
+    const s = String(requestDate || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return "";
+    const d = new Date(s + "T00:00:00");
+    if (isNaN(d.getTime())) return "";
+    d.setDate(d.getDate() + 1);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+}
+
+function osStockConfirmedPositive(it) {
+    if (!it || it.stock_loaded !== true) return false;
+    const n = Number(it.stock_qty);
+    return Number.isFinite(n) && n > 0;
+}
+
+function osStockCellHtml(it) {
+    if (!it || it.stock_loaded !== true) return "—";
+    const n = Number(it.stock_qty);
+    if (!Number.isFinite(n)) return "—";
+    const text = typeof crFormatPlainNumber === "function" ? crFormatPlainNumber(n) : String(n);
+    if (n > 0) return '<span class="os-stock-pos">' + escapeHtml(text) + "</span>";
+    return escapeHtml(text);
+}
+
+function osJournalFiltered(items, ui) {
+    const view = (ui && ui.view) || "in_stock";
+    const from = String((ui && ui.dateFrom) || "");
+    const to = String((ui && ui.dateTo) || "");
+    const picker = String((ui && ui.picker) || "");
+    return (items || []).filter(function (it) {
+        if (!it) return false;
+        const dt = String(it.request_date || "");
+        if (from && dt < from) return false;
+        if (to && dt > to) return false;
+        if (picker && String(it.picker_employee_id || "") !== picker) return false;
+        if (view === "in_stock") return osStockConfirmedPositive(it);
+        return true;
+    });
+}
+
+function osJournalTotals(list) {
+    let amount = 0;
+    (list || []).forEach(function (it) {
+        const n = Number(it && it.amount);
+        if (Number.isFinite(n)) amount += n;
+    });
+    return { count: (list || []).length, amount: amount };
+}
+
+function osCollectDraftFromDom() {
+    osDraftLines.forEach(function (line, i) {
+        const name = document.getElementById("osLnName" + i);
+        const qty = document.getElementById("osLnQty" + i);
+        const amount = document.getElementById("osLnAmount" + i);
+        const picker = document.getElementById("osLnPicker" + i);
+        const sel = document.getElementById("osLnSel" + i);
+        if (name) line.product_name = name.value;
+        if (qty) line.qty = crParseQty(qty.value, 0);
+        if (amount) {
+            const raw = String(amount.value || "").trim();
+            line.amount = raw ? crParseQty(raw, 0) : null;
+        }
+        if (picker) line.picker_employee_id = picker.value;
+        if (sel) line.selected = !!sel.checked;
+    });
+}
+
+function osRenderDraftTable() {
+    const host = document.getElementById("osLinesHost");
+    if (!host) return;
+    if (!osDraftLines.length) {
+        host.innerHTML = '<div class="empty-row">Вставьте товары из 1С или Excel — строки появятся здесь.</div>';
+        return;
+    }
+    let body = "";
+    osDraftLines.forEach(function (line, i) {
+        const nameVal = line.product_name || "";
+        const qtyVal = line.qty ? crFormatPlainNumber(line.qty) : "";
+        const amountVal = line.amount == null || line.amount === "" ? "" : crFormatPlainNumber(line.amount);
+        body += '<div class="cr-draft-line">'
+            + '<div class="cr-draft-r1">'
+            + '<input type="checkbox" class="cr-draft-sel" id="osLnSel' + i + '"'
+            + (line.selected ? " checked" : "") + ' onchange="osSyncSelectAll()">'
+            + '<span class="cr-draft-num">' + (i + 1) + "</span>"
+            + '<label class="cr-draft-field"><span>Товар</span>'
+            + '<input class="cr-ln-name" id="osLnName' + i + '" value="' + escapeAttribute(nameVal) + '"'
+            + ' title="' + escapeAttribute(nameVal) + '"></label>'
+            + '<label class="cr-draft-field"><span>Кол-во</span>'
+            + '<input class="cr-ln-qty" id="osLnQty' + i + '" inputmode="decimal" value="'
+            + escapeAttribute(qtyVal) + '"></label>'
+            + '<label class="cr-draft-field"><span>Сумма</span>'
+            + '<input class="cr-ln-amount" id="osLnAmount' + i + '" inputmode="decimal" value="'
+            + escapeAttribute(amountVal) + '"></label>'
+            + '<button type="button" class="btn btn-small cr-draft-del" onclick="osRemoveDraftLine(' + i + ')">✕</button>'
+            + "</div>"
+            + '<div class="cr-draft-r2">'
+            + '<label class="cr-draft-field"><span>Товаросборщик</span>'
+            + '<select id="osLnPicker' + i + '">' + crEmpOptions(line.picker_employee_id, "picker")
+            + "</select></label>"
+            + "</div></div>";
+    });
+    host.innerHTML = '<div class="cr-lines-wrap"><div class="cr-draft-list">' + body + "</div></div>";
+    osSyncSelectAll();
+}
+
+function osSyncSelectAll() {
+    const box = document.getElementById("osSelectAll");
+    if (!box) return;
+    if (!osDraftLines.length) {
+        box.checked = false;
+        box.indeterminate = false;
+        return;
+    }
+    let n = 0;
+    osDraftLines.forEach(function (line, i) {
+        const sel = document.getElementById("osLnSel" + i);
+        if (sel) line.selected = !!sel.checked;
+        if (line.selected) n += 1;
+    });
+    box.checked = n === osDraftLines.length;
+    box.indeterminate = n > 0 && n < osDraftLines.length;
+}
+
+function osToggleSelectAll(on) {
+    osCollectDraftFromDom();
+    osDraftLines.forEach(function (line) { line.selected = !!on; });
+    osRenderDraftTable();
+}
+
+function osAppendParsedRows(rows) {
+    osCollectDraftFromDom();
+    (rows || []).forEach(function (row) {
+        const line = osEmptyDraftLine();
+        line.product_name = row.name;
+        line.qty = crParseQty(row.qty, 0);
+        line.amount = row.amount == null || row.amount === "" ? null : crParseQty(row.amount, 0);
+        osDraftLines.push(line);
+    });
+    osRenderDraftTable();
+}
+
+function osOnPasteProducts(ev) {
+    const text = ev.clipboardData ? ev.clipboardData.getData("text") : "";
+    if (!text || !String(text).trim()) return;
+    ev.preventDefault();
+    const parsed = osParsePasteBlock(text);
+    if (!parsed.ok) {
+        toast(parsed.error || "Не удалось разобрать вставку.", "error");
+        return;
+    }
+    osAppendParsedRows(parsed.rows);
+    const box = document.getElementById("osPasteProducts");
+    if (box) box.value = "";
+    toast("Добавлено позиций: " + parsed.rows.length);
+}
+
+function osImportProductsField() {
+    const box = document.getElementById("osPasteProducts");
+    const parsed = osParsePasteBlock(box ? box.value : "");
+    if (!parsed.ok) {
+        toast(parsed.error || "Вставьте текст номенклатуры в поле выше.", "error");
+        return;
+    }
+    osAppendParsedRows(parsed.rows);
+    if (box) box.value = "";
+    toast("Добавлено позиций: " + parsed.rows.length);
+}
+
+function osPasteQtyColumn() {
+    const box = document.getElementById("osPasteQty");
+    const qtys = String(box ? box.value : "").split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+    if (!qtys.length) {
+        toast("Вставьте столбец количества.", "error");
+        return;
+    }
+    osCollectDraftFromDom();
+    if (!osDraftLines.length) {
+        toast("Сначала вставьте список товаров.", "error");
+        return;
+    }
+    qtys.forEach(function (raw, i) {
+        if (osDraftLines[i]) osDraftLines[i].qty = crParseQty(raw, osDraftLines[i].qty);
+    });
+    if (box) box.value = "";
+    osRenderDraftTable();
+    toast("Количество проставлено по порядку строк.");
+}
+
+function osPasteAmountColumn() {
+    const box = document.getElementById("osPasteAmount");
+    const sums = String(box ? box.value : "").split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+    if (!sums.length) {
+        toast("Вставьте столбец суммы.", "error");
+        return;
+    }
+    osCollectDraftFromDom();
+    if (!osDraftLines.length) {
+        toast("Сначала вставьте список товаров.", "error");
+        return;
+    }
+    sums.forEach(function (raw, i) {
+        if (osDraftLines[i]) osDraftLines[i].amount = crParseQty(raw, osDraftLines[i].amount);
+    });
+    if (box) box.value = "";
+    osRenderDraftTable();
+    toast("Суммы проставлены по порядку строк.");
+}
+
+function osAddDraftLine() {
+    osCollectDraftFromDom();
+    osDraftLines.push(osEmptyDraftLine());
+    osRenderDraftTable();
+}
+
+function osRemoveDraftLine(index) {
+    osCollectDraftFromDom();
+    osDraftLines.splice(index, 1);
+    osRenderDraftTable();
+}
+
+function osApplyDraftPicker() {
+    const sel = document.getElementById("osBulkPicker");
+    const id = sel ? String(sel.value || "") : "";
+    if (!id) {
+        toast("Выберите товаросборщика.", "error");
+        return;
+    }
+    osCollectDraftFromDom();
+    const idx = [];
+    osDraftLines.forEach(function (line, i) {
+        if (line.selected) idx.push(i);
+    });
+    if (!idx.length) {
+        toast("Отметьте строки.", "error");
+        return;
+    }
+    idx.forEach(function (i) { osDraftLines[i].picker_employee_id = id; });
+    osRenderDraftTable();
+}
+
+function osCloseModal() {
+    const back = document.getElementById("osModalBack");
+    if (back) back.classList.remove("show");
+}
+
+function osOpenCreate() {
+    if (!osCanEdit()) return;
+    osDraftLines = [];
+    osDraftSeq = 1;
+    osCommitBusy = false;
+    const modal = document.getElementById("osModal");
+    const back = document.getElementById("osModalBack");
+    if (!modal || !back) return;
+    const today = new Date().toISOString().slice(0, 10);
+    modal.innerHTML = "<h3 style=\"margin:0 0 10px\">Новые вычерки по заявке</h3>"
+        + '<p class="note os-session-note">Журнал сохраняется на сервер. Полная ведомость остатков на сервер не передаётся.</p>'
+        + '<div class="cr-form">'
+        + '<label class="cr-sm">Дата заявки<input id="osDate" type="date" value="' + escapeAttribute(today) + '"></label>'
+        + '<label>Номер заявки<input id="osRequestNo" value=""></label>'
+        + "</div>"
+        + '<div class="cr-paste-box" style="margin-top:12px">'
+        + '<div class="cr-paste-hint">Можно вставить колонки: Номенклатура, Количество, Цена, Сумма. Цена пропускается. Допустимы также варианты без цены или без суммы. Цифры внутри наименования сохраняются.</div>'
+        + '<div class="cr-form">'
+        + '<label class="wide">Номенклатура + количество + цена + сумма (Ctrl+V)<textarea id="osPasteProducts" placeholder="Туалетная бумага Лебедушка 30шт.        30    20,3    609" onpaste="osOnPasteProducts(event)"></textarea></label>'
+        + '<label>Только количества<textarea id="osPasteQty" placeholder="-5,000\n-1,000"></textarea></label>'
+        + '<label>Только суммы<textarea id="osPasteAmount" placeholder="-350,00\n-420,50"></textarea></label>'
+        + "</div>"
+        + '<div class="toolbar" style="margin-top:6px">'
+        + '<button type="button" class="btn" onclick="osImportProductsField()">Добавить товары из поля</button>'
+        + '<button type="button" class="btn" onclick="osPasteQtyColumn()">Проставить количества</button>'
+        + '<button type="button" class="btn" onclick="osPasteAmountColumn()">Проставить суммы</button>'
+        + '<button type="button" class="btn" onclick="osAddDraftLine()">+ Добавить строку</button>'
+        + "</div></div>"
+        + '<div class="cr-bulk-bar">'
+        + '<label><input type="checkbox" id="osSelectAll" onchange="osToggleSelectAll(this.checked)"> Выбрать все позиции</label>'
+        + '<label>Товаросборщик<select id="osBulkPicker">' + crEmpOptions("", "picker") + "</select></label>"
+        + '<button type="button" class="btn btn-small" onclick="osApplyDraftPicker()">Применить к выбранным</button>'
+        + "</div>"
+        + '<div id="osLinesHost"></div>'
+        + '<div class="toolbar" style="margin-top:12px;justify-content:flex-end">'
+        + '<button type="button" class="btn" onclick="osCloseModal()">Отмена</button>'
+        + '<button type="button" class="btn btn-primary" onclick="osCommitDraft()">Сохранить вычерки</button>'
+        + "</div>";
+    osRenderDraftTable();
+    back.classList.add("show");
+}
+
+function osStrikeIds() {
+    return osJournalItems().map(function (it) { return it && it.strike_id; }).filter(Boolean);
+}
+
+function osBuildCreateRows(lines, requestDate, requestNo) {
+    const ids = osStrikeIds();
+    const groupId = typeof nextPrefixedUniqueId === "function"
+        ? nextPrefixedUniqueId("osg", ids)
+        : ("osg_" + Date.now().toString(36));
+    const asOf = osNextAsOfDate(requestDate);
+    const uid = typeof currentAuthUserId === "function" ? (currentAuthUserId() || "") : "";
+    const now = new Date().toISOString();
+    const canStock = osCanStock();
+    return (lines || []).map(function (line) {
+        const row = {
+            strike_id: typeof nextPrefixedUniqueId === "function"
+                ? nextPrefixedUniqueId("os", ids)
+                : ("os_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
+            group_id: groupId,
+            request_date: requestDate,
+            request_no: requestNo,
+            product_name: String(line.product_name || "").trim(),
+            product_key: osProductKey(line.product_name),
+            qty: crParseQty(line.qty, 0),
+            amount: line.amount == null || line.amount === "" ? 0 : crParseQty(line.amount, 0),
+            picker_employee_id: String(line.picker_employee_id || ""),
+            created_at: now,
+            created_by_user_id: uid,
+            stock_qty: null,
+            stock_loaded: false,
+            stock_as_of_date: asOf,
+            stock_load_id: ""
+        };
+        ids.push(row.strike_id);
+        if (canStock) osApplyStockToItem(row);
+        return row;
+    });
+}
+
+function osPersistOps(ops, atomic) {
+    if (!wtServerMode) {
+        return Promise.resolve(typeof saveApp === "function" ? saveApp() : true);
+    }
+    if (!(typeof wtOpsUiEnabled === "function" && wtOpsUiEnabled(true))) {
+        return Promise.resolve(false);
+    }
+    return Promise.resolve(wtDomainWriterSave({
+        ops: ops,
+        atomic: atomic !== false,
+        forbidForcePut: true
+    }));
+}
+
+function osCommitDraft() {
+    if (!osCanEdit() || osCommitBusy) return;
+    osCollectDraftFromDom();
+    const requestDate = String((document.getElementById("osDate") || {}).value || "").trim();
+    const requestNo = String((document.getElementById("osRequestNo") || {}).value || "").trim();
+    if (!requestDate) {
+        toast("Укажите дату заявки.", "error");
+        return;
+    }
+    if (!requestNo) {
+        toast("Укажите номер заявки.", "error");
+        return;
+    }
+    const lines = osDraftLines.filter(function (line) {
+        return String(line.product_name || "").trim();
+    });
+    if (!lines.length) {
+        toast("Добавьте хотя бы один товар.", "error");
+        return;
+    }
+    if (lines.length > 200) {
+        toast("За один раз можно сохранить не больше 200 вычерков.", "error");
+        return;
+    }
+    osCommitBusy = true;
+    const store = ensureOrderStrikes(appData);
+    const snapshot = wtCloneJson(store.items);
+    const rows = osBuildCreateRows(lines, requestDate, requestNo);
+    rows.forEach(function (row) { store.items.push(row); });
+    const ops = rows.map(function (row) {
+        return {
+            path: "orderStrikes.items." + row.strike_id,
+            value: wtCloneJson(row),
+            expected_v: 0
+        };
+    });
+    osPersistOps(ops, true).then(function (ok) {
+        osCommitBusy = false;
+        if (typeof wtSaveOutcomeOk === "function" ? wtSaveOutcomeOk(ok) : ok === true) {
+            osCloseModal();
+            renderTerritoryOrderStrikes();
+            toast("Вычерки сохранены.");
+            return;
+        }
+        store.items = snapshot;
+        renderTerritoryOrderStrikes();
+        toast("Вычерки не записаны на сервер. Повторите сохранение.", "error");
+    }, function () {
+        osCommitBusy = false;
+        store.items = snapshot;
+        renderTerritoryOrderStrikes();
+        toast("Вычерки не записаны на сервер. Повторите сохранение.", "error");
+    });
+}
+
+function osOnFilter(field, el) {
+    osUi[field] = el && el.value != null ? String(el.value) : "";
+    renderTerritoryOrderStrikes();
+}
+
+function osSetView(view) {
+    osUi.view = view === "all" ? "all" : "in_stock";
+    renderTerritoryOrderStrikes();
+}
+
+function osHasAnyLoadedStock() {
+    if (Object.keys(osMemStockByDate || {}).length > 0) return true;
+    return osJournalItems().some(function (it) { return it && it.stock_loaded === true; });
+}
+
+function osRuDateToIso(text) {
+    const m = String(text || "").trim().match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+    if (!m) return "";
+    return m[3] + "-" + m[2] + "-" + m[1];
+}
+
+function osStockPeriodFromMatrix(matrix) {
+    const rows = matrix || [];
+    for (let r = 0; r < Math.min(rows.length, 12); r++) {
+        const line = (rows[r] || []).join(" ");
+        const m = String(line).match(/Период:\s*(\d{2}\.\d{2}\.\d{4})\s*-\s*(\d{2}\.\d{2}\.\d{4})/);
+        if (m) return { from: osRuDateToIso(m[1]), to: osRuDateToIso(m[2]) };
+    }
+    return { from: "", to: "" };
+}
+
+function osIsStockServiceName(name) {
+    const s = osStockNameKey(name).toLowerCase();
+    return !s
+        || s === "номенклатура"
+        || s === "итого"
+        || s.indexOf("итого ") === 0
+        || s === "ед. изм."
+        || s === "артикул";
+}
+
+function osIsStockWarehouseHeader(row) {
+    const a = osStockNameKey(row && row[0]);
+    const c = osStockNameKey(row && row[2]);
+    if (!a || c) return false;
+    const low = a.toLowerCase();
+    if (low === "итого" || low.indexOf("итого ") === 0 || low === "ед. изм." || low === "артикул") return false;
+    if (low === "кг" || low === "шт" || low === "уп." || low === "уп") return false;
+    if (low === "склад" || low === "параметры" || low === "параметры:") return false;
+    if (low.indexOf("ведомость") === 0) return false;
+    return true;
+}
+
+function osParseStockMatrix(matrix, requestDate) {
+    const expected = osNextAsOfDate(requestDate);
+    if (!requestDate || !expected) return { ok: false, error: "Укажите дату заявок." };
+    const period = osStockPeriodFromMatrix(matrix);
+    if (!period.from || !period.to) return { ok: false, error: "В файле не найдена дата периода отчёта." };
+    if (period.from !== period.to) return { ok: false, error: "Отчёт должен быть за один день, следующий после даты заявок." };
+    if (period.from !== expected) {
+        return { ok: false, error: "Дата отчёта должна быть следующим днём после даты заявок." };
+    }
+    const warehouses = [];
+    const byKey = {};
+    let headerSeen = false;
+    (matrix || []).forEach(function (row) {
+        if (!row) return;
+        const name = osStockNameKey(row[2]);
+        if (!headerSeen) {
+            if (name.toLowerCase() === "номенклатура") headerSeen = true;
+            return;
+        }
+        if (osIsStockWarehouseHeader(row)) {
+            warehouses.push(osStockNameKey(row[0]));
+            return;
+        }
+        if (osIsStockServiceName(name)) return;
+        const raw = row[12];
+        if (raw == null || String(raw).trim() === "") return;
+        if (!osLooksLikeQty(raw) && !Number.isFinite(Number(String(raw).replace(",", ".")))) return;
+        const qty = crParseQty(raw, null);
+        if (qty == null || !Number.isFinite(qty)) return;
+        if (Object.prototype.hasOwnProperty.call(byKey, name)) {
+            byKey[name] = { duplicate: true };
+            return;
+        }
+        byKey[name] = qty;
+    });
+    if (!headerSeen) return { ok: false, error: "В файле не найден заголовок номенклатуры." };
+    const uniqWh = [];
+    warehouses.forEach(function (w) {
+        if (uniqWh.indexOf(w) === -1) uniqWh.push(w);
+    });
+    if (uniqWh.length > 1) return { ok: false, error: "В файле несколько складов. Остатки складов не суммируются." };
+    const keys = Object.keys(byKey);
+    if (!keys.length) return { ok: false, error: "В файле нет строк с начальным остатком." };
+    for (let i = 0; i < keys.length; i++) {
+        if (byKey[keys[i]] && byKey[keys[i]].duplicate) {
+            return { ok: false, error: "В файле повторяется наименование товара. Загрузка остановлена." };
+        }
+    }
+    return { ok: true, asOf: expected, byKey: byKey, error: "" };
+}
+
+function osResetStockForDate(asOf, items) {
+    (items || osJournalItems()).forEach(function (it) {
+        if (!it || it.stock_as_of_date !== asOf) return;
+        it.stock_qty = null;
+        it.stock_loaded = false;
+        it.stock_load_id = "";
+    });
+}
+
+function osApplyStockToItem(it) {
+    if (!it) return;
+    const pack = osMemStockByDate[it.stock_as_of_date];
+    const key = osStockNameKey(it.product_name);
+    if (pack && pack.byKey && Object.prototype.hasOwnProperty.call(pack.byKey, key)) {
+        it.stock_qty = pack.byKey[key];
+        it.stock_loaded = true;
+        it.stock_load_id = pack.load_id || "";
+        return;
+    }
+    it.stock_qty = null;
+    it.stock_loaded = false;
+    it.stock_load_id = "";
+}
+
+function osApplyStockForDate(asOf, items) {
+    (items || osJournalItems()).forEach(function (it) {
+        if (it && it.stock_as_of_date === asOf) osApplyStockToItem(it);
+    });
+}
+
+function osCommitStockLoad(parsed) {
+    if (!parsed || !parsed.ok) return false;
+    const asOf = parsed.asOf;
+    osMemStockByDate[asOf] = {
+        load_id: "osstk_" + Date.now().toString(36),
+        byKey: parsed.byKey
+    };
+    return true;
+}
+
+function osBuildStockReloadRows(asOf) {
+    const pack = osMemStockByDate[asOf];
+    const rows = [];
+    osJournalItems().forEach(function (it) {
+        if (!it || it.stock_as_of_date !== asOf) return;
+        const next = wtCloneJson(it);
+        osApplyStockToItem(next);
+        if (pack && next.stock_loaded === true) next.stock_load_id = pack.load_id || "";
+        rows.push(next);
+    });
+    return rows;
+}
+
+function osMatrixFromXlsxText(text) {
+    return String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").map(function (line) {
+        return String(line || "").split("\t");
+    });
+}
+
+function osXlsxSheetToMatrix(sheetXml, shared) {
+    const rows = {};
+    const cellRe = /<c\b([^>]*)\/>|<c\b([^>]*)>([\s\S]*?)<\/c>/gi;
+    let m;
+    while ((m = cellRe.exec(sheetXml))) {
+        const selfClosing = m[1] != null;
+        const attrs = selfClosing ? m[1] : (m[2] || "");
+        const body = selfClosing ? "" : (m[3] || "");
+        const refM = attrs.match(/\br="([^"]+)"/i);
+        if (!refM || typeof frXlsxColRow !== "function") continue;
+        const pos = frXlsxColRow(refM[1]);
+        if (!pos) continue;
+        const typeM = attrs.match(/\bt="([^"]+)"/i);
+        const type = typeM ? typeM[1] : "";
+        let val = "";
+        if (!selfClosing) {
+            if (type === "inlineStr") {
+                const tM = body.match(/<t\b[^>]*>([\s\S]*?)<\/t>/i);
+                val = tM && typeof frXmlDecodeEntities === "function" ? frXmlDecodeEntities(tM[1]) : (tM ? tM[1] : "");
+            } else {
+                const vM = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i);
+                const raw = vM
+                    ? (typeof frXmlDecodeEntities === "function" ? frXmlDecodeEntities(vM[1]) : vM[1])
+                    : "";
+                if (type === "s") {
+                    const idx = Number(raw);
+                    val = shared && shared[idx] != null ? String(shared[idx]) : raw;
+                } else {
+                    val = raw;
+                }
+            }
+        }
+        if (!rows[pos.row]) rows[pos.row] = {};
+        rows[pos.row][pos.col] = val;
+    }
+    const rowIdx = Object.keys(rows).map(Number).sort(function (a, b) { return a - b; });
+    return rowIdx.map(function (ri) {
+        const cols = rows[ri];
+        const maxCol = Math.max.apply(null, Object.keys(cols).map(Number).concat([-1]));
+        const line = [];
+        for (let c = 0; c <= maxCol; c++) line.push(cols[c] != null ? String(cols[c]) : "");
+        return line;
+    });
+}
+
+function osXlsxArrayBufferToMatrix(arrayBuffer) {
+    if (typeof frZipReadFiles !== "function") {
+        return Promise.reject(new Error("Чтение Excel недоступно."));
+    }
+    return frZipReadFiles(arrayBuffer).then(function (files) {
+        const ssBytes = files["xl/sharedStrings.xml"] || files["xl\\sharedStrings.xml"];
+        const shared = ssBytes && typeof frXlsxSharedStrings === "function" && typeof frBytesToUtf8 === "function"
+            ? frXlsxSharedStrings(frBytesToUtf8(ssBytes))
+            : [];
+        const sheetPath = typeof frXlsxPickSheetPath === "function" ? frXlsxPickSheetPath(files) : "";
+        if (!sheetPath) throw new Error("В книге нет листа worksheet");
+        const sheetBytes = files[sheetPath] || files[sheetPath.replace(/\//g, "\\")];
+        if (!sheetBytes) throw new Error("Не удалось открыть лист " + sheetPath);
+        const matrix = osXlsxSheetToMatrix(frBytesToUtf8(sheetBytes), shared);
+        if (!matrix.length) throw new Error("Лист пустой");
+        return matrix;
+    });
+}
+
+function osOpenStockLoad() {
+    if (!osCanStock()) return;
+    osStockLoadBusy = false;
+    const modal = document.getElementById("osModal");
+    const back = document.getElementById("osModalBack");
+    if (!modal || !back) return;
+    modal.innerHTML = "<h3 style=\"margin:0 0 10px\">Загрузить остатки из 1С</h3>"
+        + '<p class="note os-session-note">Полная ведомость остаётся только в памяти этой вкладки. На сервер сохраняются остатки вычеркнутых товаров. Дата отчёта должна быть следующим днём после даты заявок. Берётся начальный остаток.</p>'
+        + '<div class="cr-form">'
+        + '<label class="cr-sm">Дата заявок<input id="osStockRequestDate" type="date"></label>'
+        + '<label class="wide">Файл ведомости (.xlsx)<input id="osStockFile" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></label>'
+        + "</div>"
+        + '<div class="toolbar" style="margin-top:12px;justify-content:flex-end">'
+        + '<button type="button" class="btn" onclick="osCloseModal()">Отмена</button>'
+        + '<button type="button" class="btn btn-primary" onclick="osRunStockLoad()">Загрузить</button>'
+        + "</div>";
+    back.classList.add("show");
+}
+
+function osRunStockLoad() {
+    if (!osCanStock() || osStockLoadBusy) return;
+    const requestDate = String((document.getElementById("osStockRequestDate") || {}).value || "").trim();
+    const fileInput = document.getElementById("osStockFile");
+    const file = fileInput && fileInput.files && fileInput.files[0];
+    if (!requestDate) {
+        toast("Укажите дату заявок.", "error");
+        return;
+    }
+    if (!file) {
+        toast("Выберите файл Excel.", "error");
+        return;
+    }
+    if (!/\.xlsx$/i.test(file.name || "")) {
+        toast("Нужен файл .xlsx.", "error");
+        return;
+    }
+    if (typeof osXlsxArrayBufferToMatrix !== "function") {
+        toast("Чтение Excel недоступно.", "error");
+        return;
+    }
+    osStockLoadBusy = true;
+    file.arrayBuffer().then(function (buf) {
+        return osXlsxArrayBufferToMatrix(buf);
+    }).then(function (matrix) {
+        const parsed = osParseStockMatrix(matrix, requestDate);
+        if (!parsed.ok) {
+            toast(parsed.error || "Не удалось разобрать отчёт.", "error");
+            return;
+        }
+        osCommitStockLoad(parsed);
+        const asOf = parsed.asOf;
+        const reloadRows = osBuildStockReloadRows(asOf);
+        if (!reloadRows.length) {
+            osCloseModal();
+            renderTerritoryOrderStrikes();
+            toast("Ведомость принята в память этой сессии. Вычерков за эту дату нет.");
+            return;
+        }
+        if (reloadRows.length > OS_OPS_BULK_MAX_ITEMS) {
+            toast("За эту дату слишком много вычерков для одной загрузки остатков.", "error");
+            return;
+        }
+        const pack = osMemStockByDate[asOf] || {};
+        const bulkValue = {
+            as_of_date: asOf,
+            stock_load_id: pack.load_id || ("osstk_" + Date.now().toString(36)),
+            items: reloadRows.map(function (row) {
+                return {
+                    expected_v: typeof wtRecordVersion === "function" ? wtRecordVersion("orderStrikes.items." + row.strike_id) : 0,
+                    value: row
+                };
+            })
+        };
+        const store = ensureOrderStrikes(appData);
+        const snapshot = wtCloneJson(store.items);
+        function applyReloadRows() {
+            const byId = {};
+            reloadRows.forEach(function (row) { byId[row.strike_id] = row; });
+            store.items = store.items.map(function (it) {
+                return it && byId[it.strike_id] ? byId[it.strike_id] : it;
+            });
+        }
+        if (!wtServerMode) applyReloadRows();
+        return osPersistOps([{
+            path: OS_OPS_BULK_PATH,
+            value: bulkValue,
+            expected_v: 0
+        }], true).then(function (ok) {
+            if (typeof wtSaveOutcomeOk === "function" ? wtSaveOutcomeOk(ok) : ok === true) {
+                if (wtServerMode) applyReloadRows();
+                osCloseModal();
+                renderTerritoryOrderStrikes();
+                toast("Остатки вычеркнутых товаров сохранены.");
+                return;
+            }
+            store.items = snapshot;
+            renderTerritoryOrderStrikes();
+            toast("Остатки не записаны на сервер. Журнал не изменён.", "error");
+        });
+    }).catch(function (err) {
+        toast("Не удалось прочитать Excel: " + (err && err.message ? err.message : "ошибка"), "error");
+    }).then(function () {
+        osStockLoadBusy = false;
+    });
+}
+
+function osSoftKeepJournalAfterMerge(baseList, localList, serverList, mergedList) {
+    const serverIds = {};
+    (Array.isArray(serverList) ? serverList : []).forEach(function (row) {
+        if (row && row.strike_id != null && row.strike_id !== "") serverIds[String(row.strike_id)] = 1;
+    });
+    const baseIds = {};
+    (Array.isArray(baseList) ? baseList : []).forEach(function (row) {
+        if (row && row.strike_id != null && row.strike_id !== "") baseIds[String(row.strike_id)] = 1;
+    });
+    return (Array.isArray(mergedList) ? mergedList : []).filter(function (row) {
+        if (!row || row.strike_id == null || row.strike_id === "") return false;
+        const sid = String(row.strike_id);
+        if (serverIds[sid]) return true;
+        return !baseIds[sid];
+    });
+}
+
+function osFindStrike(strikeId) {
+    const sid = String(strikeId || "");
+    const items = osJournalItems();
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] && String(items[i].strike_id) === sid) return items[i];
+    }
+    return null;
+}
+
+function osStrikePath(strikeId) {
+    return "orderStrikes.items." + String(strikeId || "");
+}
+
+function osRestoreJournalSnapshot(snapshot) {
+    const store = ensureOrderStrikes(appData);
+    store.items = Array.isArray(snapshot) ? snapshot : [];
+    renderTerritoryOrderStrikes();
+}
+
+function osPersistJournalOp(op, snapshot, okToast, errToast) {
+    return osPersistOps([op], true).then(function (ok) {
+        osRowEditBusy = false;
+        if (typeof wtSaveOutcomeOk === "function" ? wtSaveOutcomeOk(ok) : ok === true) {
+            renderTerritoryOrderStrikes();
+            if (okToast) toast(okToast);
+            return true;
+        }
+        osRestoreJournalSnapshot(snapshot);
+        toast(errToast || "Изменение не записано на сервер.", "error");
+        return false;
+    }, function () {
+        osRowEditBusy = false;
+        osRestoreJournalSnapshot(snapshot);
+        toast(errToast || "Изменение не записано на сервер.", "error");
+        return false;
+    });
+}
+
+function osSetPicker(strikeId, value) {
+    if (!osCanEdit() || osRowEditBusy) return;
+    const it = osFindStrike(strikeId);
+    if (!it) return;
+    const next = String(value || "");
+    if (String(it.picker_employee_id || "") === next) return;
+    const store = ensureOrderStrikes(appData);
+    const snapshot = wtCloneJson(store.items);
+    const row = wtCloneJson(it);
+    row.picker_employee_id = next;
+    osRowEditBusy = true;
+    it.picker_employee_id = next;
+    osPersistJournalOp({
+        path: osStrikePath(row.strike_id),
+        value: row,
+        expected_v: typeof wtRecordVersion === "function" ? wtRecordVersion(osStrikePath(row.strike_id)) : 0
+    }, snapshot, "Товаросборщик сохранён.", "Товаросборщик не записан на сервер. Возвращено прежнее значение.");
+}
+
+function osDeleteStrike(strikeId) {
+    if (!osCanEdit() || osRowEditBusy) return;
+    const it = osFindStrike(strikeId);
+    if (!it) return;
+    if (!confirm("Удалить этот вычерк?")) return;
+    const store = ensureOrderStrikes(appData);
+    const snapshot = wtCloneJson(store.items);
+    const sid = String(it.strike_id);
+    store.items = store.items.filter(function (row) { return !row || String(row.strike_id) !== sid; });
+    osRowEditBusy = true;
+    renderTerritoryOrderStrikes();
+    osPersistJournalOp({
+        path: osStrikePath(sid),
+        value: null,
+        expected_v: typeof wtRecordVersion === "function" ? wtRecordVersion(osStrikePath(sid)) : 0
+    }, snapshot, "Вычерк удалён.", "Удаление не записано на сервер. Запись возвращена.");
+}
+
+function osPickerFilterOptions(selected) {
+    let html = '<option value="">Все</option>';
+    const seen = {};
+    osJournalItems().forEach(function (it) {
+        const id = String((it && it.picker_employee_id) || "");
+        if (!id || seen[id]) return;
+        seen[id] = true;
+        html += '<option value="' + escapeAttribute(id) + '"' + (id === selected ? " selected" : "") + ">"
+            + escapeHtml((typeof crEmpName === "function" && crEmpName(id)) || id) + "</option>";
+    });
+    return html;
+}
+
+function renderTerritoryOrderStrikes() {
+    const root = document.getElementById("territoryOrderStrikesRoot");
+    if (!root) return;
+    if (!osCanAccess()) {
+        root.innerHTML = '<div class="empty-row">Недостаточно прав для журнала вычерков.</div>';
+        return;
+    }
+    if (!osUi.view) osUi.view = "in_stock";
+    const visible = osJournalFiltered(osJournalItems(), osUi);
+    const tot = osJournalTotals(visible);
+    const canEditJournal = osCanEdit();
+    let rows = "";
+    visible.forEach(function (it) {
+        const sid = String(it.strike_id || "");
+        const qtyText = it.qty ? crFormatPlainNumber(it.qty) : "0";
+        const amtText = crFormatPlainNumber(it.amount);
+        const pickerText = (typeof crEmpName === "function" && crEmpName(it.picker_employee_id)) || "—";
+        const pickerCell = canEditJournal
+            ? '<select onchange="osSetPicker(\'' + escapeAttribute(sid) + '\',this.value)">' + crEmpOptions(it.picker_employee_id || "", "picker") + "</select>"
+            : escapeHtml(pickerText);
+        rows += "<tr>"
+            + "<td>" + escapeHtml(typeof crFmtDate === "function" ? crFmtDate(it.request_date) : it.request_date) + "</td>"
+            + "<td>" + escapeHtml(it.request_no || "") + "</td>"
+            + '<td class="cr-wrap-text">' + escapeHtml(it.product_name || "") + "</td>"
+            + '<td class="cr-qty">' + escapeHtml(qtyText) + "</td>"
+            + "<td>" + osStockCellHtml(it) + "</td>"
+            + '<td class="cr-num">' + escapeHtml(amtText) + "</td>"
+            + "<td>" + pickerCell + "</td>"
+            + (canEditJournal ? '<td><button type="button" class="btn btn-small" onclick="osDeleteStrike(\'' + escapeAttribute(sid) + '\')">✕</button></td>' : "")
+            + "</tr>";
+    });
+    if (!rows) {
+        rows = '<tr><td colspan="' + (canEditJournal ? "8" : "7") + '"><div class="empty-row">'
+            + (osUi.view === "in_stock"
+                ? (osHasAnyLoadedStock()
+                    ? "Нет позиций с подтверждённым положительным остатком."
+                    : "Нет позиций с подтверждённым положительным остатком. Остатки из 1С ещё не загружены.")
+                : "Нет вычерков за выбранный период.")
+            + "</div></td></tr>";
+    }
+    root.innerHTML = '<div class="cr-page">'
+        + '<div class="cr-head"><div><div class="cr-crumb">Территория → Метрики → Вычерки по заявкам</div>'
+        + "<h2>Вычерки по заявкам</h2></div>"
+        + '<div class="os-head-actions">'
+        + (osCanStock() ? '<button type="button" class="btn" onclick="osOpenStockLoad()">Загрузить остатки из 1С</button>' : "")
+        + (osCanEdit() ? '<button type="button" class="btn btn-primary" onclick="osOpenCreate()">+ Внести вычерки</button>' : "")
+        + "</div></div>"
+        + '<p class="note os-session-note">Журнал сохраняется на сервер и восстанавливается после обновления страницы. Полная ведомость 1С хранится только в памяти текущей сессии.</p>'
+        + '<div class="cr-tabs">'
+        + '<button type="button" class="cr-tab' + (osUi.view === "in_stock" ? " on" : "") + '" onclick="osSetView(\'in_stock\')">При наличии товара</button>'
+        + '<button type="button" class="cr-tab' + (osUi.view === "all" ? " on" : "") + '" onclick="osSetView(\'all\')">Все вычерки</button>'
+        + "</div>"
+        + '<div class="cr-filters"><div class="cr-filter-row">'
+        + '<label>Дата с<input type="date" value="' + escapeAttribute(osUi.dateFrom || "") + '" onchange="osOnFilter(\'dateFrom\',this)"></label>'
+        + '<label>Дата по<input type="date" value="' + escapeAttribute(osUi.dateTo || "") + '" onchange="osOnFilter(\'dateTo\',this)"></label>'
+        + '<label>Товаросборщик<select onchange="osOnFilter(\'picker\',this)">' + osPickerFilterOptions(osUi.picker) + "</select></label>"
+        + "</div></div>"
+        + '<div class="cr-wrap"><table class="cr-table mgmt-table"><thead><tr>'
+        + "<th>Дата заявки</th><th>Номер заявки</th><th>Номенклатура</th><th>Количество</th>"
+        + "<th>Остаток по 1С</th><th>Сумма</th><th>Товаросборщик</th>"
+        + (canEditJournal ? "<th></th>" : "")
+        + "</tr></thead><tbody>" + rows + "</tbody>"
+        + '<tfoot><tr class="cr-period-total"><td colspan="5">Позиций: ' + tot.count + "</td>"
+        + '<td class="cr-num">' + escapeHtml(crFormatPlainNumber(tot.amount)) + "</td>"
+        + "<td>Итого сумма вычерков</td>"
+        + (canEditJournal ? "<td></td>" : "")
+        + "</tr></tfoot></table></div></div>";
 }
 </script>
 <script src="fr-mod.js"></script>

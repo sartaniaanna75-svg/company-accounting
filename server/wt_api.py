@@ -62,6 +62,9 @@ ADMIN_PERM_KEYS = (
     "customerReturnsGive",
     "customerReturnsRebill",
     "customerReturnsDriver",
+    "orderStrikes",
+    "orderStrikesEdit",
+    "orderStrikesStock",
 )
 BOOTSTRAP_DEPARTMENTS = ("shop", "office", "warehouse", "drivers", "summary")
 
@@ -2064,6 +2067,8 @@ def _can_write_top(user: dict, key: str) -> bool:
         return user_has_perm(user, "orgStructure", "edit")
     if key == "customerReturns":
         return user_has_perm(user, "customerReturns", "edit")
+    if key == "orderStrikes":
+        return user_can_edit_order_strikes(user) or user_can_stock_order_strikes(user)
     return False
 
 
@@ -3029,6 +3034,17 @@ def _merge_admin_payload(current: dict, incoming: dict) -> dict:
                 stored.get("employeeIdCounters"), val
             )
             continue
+        if key == "orderStrikes":
+            merged_os, os_err = merge_order_strikes_put(
+                stored.get("orderStrikes"),
+                val,
+                {"role": "admin", "legacy_role": "admin"},
+                order_strikes_deleted_ids(stored),
+            )
+            if os_err:
+                raise OrderStrikesPutError(os_err)
+            stored["orderStrikes"] = merged_os
+            continue
         if key == "workspaces":
             if not isinstance(val, list) or not val:
                 continue
@@ -3287,6 +3303,17 @@ def _staff_put_forbidden(current: dict, incoming: dict, user: dict) -> bool:
             if _salary_branch_forbidden(current.get(key), val, user):
                 return True
             continue
+        if key == "orderStrikes":
+            if not _can_write_top(user, key):
+                if _empty_wipe(val, current.get(key)) or _same(val, current.get(key)):
+                    continue
+                return True
+            _merged, os_err = merge_order_strikes_put(
+                current.get(key), val, user, order_strikes_deleted_ids(current)
+            )
+            if os_err:
+                return True
+            continue
         if _can_write_top(user, key):
             allow_sal = user_has_perm(user, "salary", "edit") or key == "financeRec"
             if _closed_field_violations(current.get(key), val, allow_sal):
@@ -3359,8 +3386,17 @@ def _apply_staff_writes(current: dict, incoming: dict, user: dict) -> dict:
         "financeRec",
         "orgStructure",
         "customerReturns",
+        "orderStrikes",
     ):
         if key not in incoming or not _can_write_top(user, key):
+            continue
+        if key == "orderStrikes":
+            merged_os, os_err = merge_order_strikes_put(
+                stored.get(key), incoming.get(key), user, order_strikes_deleted_ids(stored)
+            )
+            if os_err:
+                raise OrderStrikesPutError(os_err)
+            stored[key] = merged_os
             continue
         if key == "shopMetrics":
             stored[key] = _apply_metric_root(stored.get(key), incoming.get(key), user, "shop", emp_dept)
@@ -3493,6 +3529,439 @@ FR_LIST_ID_FIELDS = {
 FR_OPS_BULK_SEGMENT = "$bulk"
 FR_OPS_BULK_PATH = "financeRec.operations.$bulk"
 FR_OPS_BULK_MAX_ITEMS = 2000
+# Вычерки: отдельный $bulk только для атомарной перезагрузки остатков журнала.
+# 500 > лимита OPS 200, но журнал одной даты — только вычеркнутые строки, не полная ведомость 1С.
+OS_OPS_BULK_PATH = "orderStrikes.items.$bulk"
+OS_OPS_BULK_MAX_ITEMS = 500
+OS_ITEM_FIELDS = frozenset(
+    {
+        "strike_id",
+        "group_id",
+        "request_date",
+        "request_no",
+        "product_name",
+        "product_key",
+        "qty",
+        "amount",
+        "picker_employee_id",
+        "stock_qty",
+        "stock_loaded",
+        "stock_as_of_date",
+        "stock_load_id",
+        "created_at",
+        "created_by_user_id",
+        "updated_at",
+        "updated_by_user_id",
+    }
+)
+OS_JOURNAL_FIELDS = (
+    "strike_id",
+    "group_id",
+    "request_date",
+    "request_no",
+    "product_name",
+    "product_key",
+    "qty",
+    "amount",
+    "picker_employee_id",
+    "created_at",
+    "created_by_user_id",
+)
+OS_STOCK_FIELDS = ("stock_qty", "stock_loaded", "stock_as_of_date", "stock_load_id")
+OS_IDENTITY_FIELDS = (
+    "strike_id",
+    "group_id",
+    "request_date",
+    "request_no",
+    "product_name",
+    "product_key",
+    "created_at",
+    "created_by_user_id",
+)
+OS_EDITABLE_JOURNAL_FIELDS = ("picker_employee_id",)
+OS_LEDGER_KEYS = frozenset(
+    {
+        "osMemStockByDate",
+        "stockByDate",
+        "byKey",
+        "ledger",
+        "excel",
+        "matrix",
+        "warehouses",
+        "stockMap",
+        "fullLedger",
+        "xlsx",
+    }
+)
+OS_TERRITORY_CODES = frozenset({"office", "warehouse", "drivers"})
+OS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+class OrderStrikesPutError(Exception):
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+def user_in_order_strikes_territory(user: dict | None) -> bool:
+    if is_app_admin(user):
+        return True
+    return bool(user_dept_codes(user) & OS_TERRITORY_CODES) if user else False
+
+
+def user_can_view_order_strikes(user: dict | None) -> bool:
+    if is_app_admin(user):
+        return True
+    if not user_in_order_strikes_territory(user):
+        return False
+    return (
+        user_has_perm(user, "orderStrikes", "view")
+        or user_has_perm(user, "orderStrikesEdit", "view")
+        or user_has_perm(user, "orderStrikesStock", "view")
+    )
+
+
+def user_can_edit_order_strikes(user: dict | None) -> bool:
+    if is_app_admin(user):
+        return True
+    return user_in_order_strikes_territory(user) and user_has_perm(user, "orderStrikesEdit", "edit")
+
+
+def user_can_stock_order_strikes(user: dict | None) -> bool:
+    if is_app_admin(user):
+        return True
+    return user_in_order_strikes_territory(user) and user_has_perm(user, "orderStrikesStock", "edit")
+
+
+def payload_has_order_strikes_ledger(node: Any) -> bool:
+    if isinstance(node, dict):
+        for key, val in node.items():
+            if str(key) in OS_LEDGER_KEYS:
+                return True
+            if payload_has_order_strikes_ledger(val):
+                return True
+        return False
+    if isinstance(node, list):
+        return any(payload_has_order_strikes_ledger(item) for item in node)
+    return False
+
+
+def _os_unconfirmed_stock(row: dict) -> dict:
+    out = dict(row)
+    out["stock_qty"] = None
+    out["stock_loaded"] = False
+    out["stock_load_id"] = ""
+    return out
+
+
+def sanitize_order_strike_item(raw: Any, *, allow_confirmed_stock: bool) -> tuple[dict | None, str | None]:
+    if not isinstance(raw, dict):
+        return None, "Запись вычерка должна быть объектом."
+    extra = [str(k) for k in raw.keys() if str(k) not in OS_ITEM_FIELDS]
+    if extra:
+        return None, "В журнале вычерков есть посторонние поля."
+    sid = str(raw.get("strike_id") or "").strip()
+    if not sid or not OS_ID_RE.match(sid) or sid == FR_OPS_BULK_SEGMENT:
+        return None, "Некорректный strike_id."
+    name = str(raw.get("product_name") or "").strip()
+    if not name:
+        return None, "У вычерка должна быть номенклатура."
+    request_date = str(raw.get("request_date") or "").strip()
+    request_no = str(raw.get("request_no") or "").strip()
+    if not request_date or not request_no:
+        return None, "У вычерка должны быть дата и номер заявки."
+    out = {key: _clone(raw.get(key)) for key in OS_ITEM_FIELDS if key in raw}
+    out["strike_id"] = sid
+    out["product_name"] = name
+    out["request_date"] = request_date
+    out["request_no"] = request_no
+    if not allow_confirmed_stock:
+        if raw.get("stock_loaded") is True or raw.get("stock_qty") not in (None, ""):
+            return None, "Подтверждённые остатки может записывать только сотрудник с правом загрузки остатков."
+        out = _os_unconfirmed_stock(out)
+        if not out.get("stock_as_of_date"):
+            out["stock_as_of_date"] = str(raw.get("stock_as_of_date") or "")
+    else:
+        loaded = raw.get("stock_loaded") is True
+        out["stock_loaded"] = loaded
+        if loaded:
+            try:
+                out["stock_qty"] = float(raw.get("stock_qty"))
+            except (TypeError, ValueError):
+                return None, "Подтверждённый остаток должен быть числом."
+        else:
+            out["stock_qty"] = None
+            out["stock_load_id"] = str(raw.get("stock_load_id") or "")
+    return out, None
+
+
+def sanitize_order_strikes_root(raw: Any) -> dict:
+    items_out: list[dict] = []
+    src = raw if isinstance(raw, dict) else {}
+    items = src.get("items") if isinstance(src.get("items"), list) else []
+    for row in items:
+        clean, err = sanitize_order_strike_item(row, allow_confirmed_stock=True)
+        if err or not clean:
+            continue
+        items_out.append(clean)
+    return {"items": items_out}
+
+
+def _os_journal_same(left: dict, right: dict) -> bool:
+    for key in OS_JOURNAL_FIELDS:
+        if not _same(left.get(key), right.get(key)):
+            return False
+    return True
+
+
+def _os_stock_same(left: dict, right: dict) -> bool:
+    for key in OS_STOCK_FIELDS:
+        if not _same(left.get(key), right.get(key)):
+            return False
+    return True
+
+
+def _os_identity_same(left: dict, right: dict) -> bool:
+    for key in OS_IDENTITY_FIELDS:
+        if not _same(left.get(key), right.get(key)):
+            return False
+    return True
+
+
+def _os_finite_number(raw: Any) -> float | None:
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return num
+
+
+def order_strikes_deleted_ids(payload: Any) -> set[str]:
+    out: set[str] = set()
+    if not isinstance(payload, dict):
+        return out
+    prefix = "orderStrikes.items."
+    for path, meta in records_map(payload).items():
+        p = str(path or "")
+        if not p.startswith(prefix) or p == OS_OPS_BULK_PATH:
+            continue
+        if isinstance(meta, dict) and meta.get("deleted") is True:
+            sid = p[len(prefix) :]
+            if sid:
+                out.add(sid)
+    return out
+
+
+def order_strike_is_deleted(payload: Any, strike_id: str) -> bool:
+    sid = str(strike_id or "").strip()
+    return bool(sid) and sid in order_strikes_deleted_ids(payload)
+
+
+def mark_order_strike_deleted(payload: dict, strike_id: str) -> dict:
+    sid = str(strike_id or "").strip()
+    if not sid or not isinstance(payload, dict):
+        return payload
+    path = "orderStrikes.items." + sid
+    meta = dict(records_map(payload))
+    row = dict(meta.get(path) or {})
+    if not row:
+        row = {"v": record_version(payload, path), "updated_at": datetime.now(timezone.utc).isoformat()}
+    row["deleted"] = True
+    meta[path] = row
+    payload[WT_RECORDS_KEY] = meta
+    return payload
+
+
+def apply_order_strike_journal_edit(existing: dict, clean: dict) -> tuple[dict | None, str | None]:
+    if not _os_identity_same(existing, clean):
+        return None, "Можно исправить только товаросборщика."
+    old_qty = _os_finite_number(existing.get("qty"))
+    new_qty = _os_finite_number(clean.get("qty"))
+    old_amount = _os_finite_number(existing.get("amount"))
+    new_amount = _os_finite_number(clean.get("amount"))
+    if old_qty is None or new_qty is None or old_qty != new_qty:
+        return None, "Количество сохранённого вычерка изменять нельзя."
+    if old_amount is None or new_amount is None or old_amount != new_amount:
+        return None, "Сумму сохранённого вычерка изменять нельзя."
+    out = _clone(existing)
+    out["picker_employee_id"] = str(clean.get("picker_employee_id") or "")
+    for key in OS_STOCK_FIELDS:
+        out[key] = _clone(existing.get(key))
+    return out, None
+
+
+def merge_order_strikes_put(
+    current: Any, incoming: Any, user: dict, deleted_ids: set[str] | None = None
+) -> tuple[dict | None, str | None]:
+    if payload_has_order_strikes_ledger(incoming):
+        return None, "Полную ведомость остатков сохранять нельзя."
+    if not isinstance(incoming, dict):
+        return None, "Раздел вычерков должен быть объектом."
+    extra = [str(k) for k in incoming.keys() if str(k) != "items"]
+    if extra:
+        return None, "В разделе вычерков есть посторонние поля."
+    incoming_items = incoming.get("items")
+    if incoming_items is None:
+        incoming_items = []
+    if not isinstance(incoming_items, list):
+        return None, "Журнал вычерков должен быть списком."
+    cur_root = current if isinstance(current, dict) else {}
+    cur_items = cur_root.get("items") if isinstance(cur_root.get("items"), list) else []
+    by_id: dict[str, dict] = {}
+    order: list[str] = []
+    for row in cur_items:
+        if not isinstance(row, dict):
+            continue
+        sid = str(row.get("strike_id") or "").strip()
+        if not sid or sid in by_id:
+            continue
+        by_id[sid] = _clone(row)
+        order.append(sid)
+    can_edit = user_can_edit_order_strikes(user)
+    can_stock = user_can_stock_order_strikes(user)
+    seen: set[str] = set()
+    for raw in incoming_items:
+        sid_raw = str((raw or {}).get("strike_id") or "").strip() if isinstance(raw, dict) else ""
+        existing_preview = by_id.get(sid_raw)
+        clean, err = sanitize_order_strike_item(
+            raw, allow_confirmed_stock=True if existing_preview is not None else can_stock
+        )
+        if err:
+            return None, err
+        assert clean is not None
+        sid = clean["strike_id"]
+        if sid in seen:
+            return None, "Повтор strike_id в PUT."
+        seen.add(sid)
+        existing = by_id.get(sid)
+        if existing is None:
+            if sid in (deleted_ids or set()):
+                # Устаревший PUT не восстанавливает удалённый strike_id.
+                continue
+            if not can_edit:
+                return None, "Недостаточно прав для внесения вычерков."
+            if not can_stock:
+                if isinstance(raw, dict) and (
+                    raw.get("stock_loaded") is True or raw.get("stock_qty") not in (None, "")
+                ):
+                    return None, "Подтверждённые остатки может записывать только сотрудник с правом загрузки остатков."
+                clean = _os_unconfirmed_stock(clean)
+            by_id[sid] = clean
+            order.append(sid)
+            continue
+        if not _os_journal_same(existing, clean):
+            return None, "Сохранённые вычерки нельзя изменять."
+        if not _os_stock_same(existing, clean):
+            if not can_stock:
+                return None, "Подтверждённые остатки может записывать только сотрудник с правом загрузки остатков."
+            existing = _clone(existing)
+            for key in OS_STOCK_FIELDS:
+                existing[key] = _clone(clean.get(key))
+            existing["updated_at"] = clean.get("updated_at") or existing.get("updated_at")
+            existing["updated_by_user_id"] = clean.get("updated_by_user_id") or existing.get("updated_by_user_id")
+            by_id[sid] = existing
+    # Отсутствующие во входящем PUT id не удаляем: устаревший снимок не должен терять чужие записи.
+    return {"items": [by_id[sid] for sid in order if sid in by_id]}, None
+
+
+def apply_order_strikes_bulk(payload: dict, raw_value: Any, user: dict) -> tuple[dict | None, dict | None]:
+    if not user_can_stock_order_strikes(user):
+        return None, {"error": "forbidden", "message": "Недостаточно прав для загрузки остатков."}
+    if not isinstance(raw_value, dict):
+        return None, {"error": "invalid value", "message": "Значение $bulk вычерков должно быть объектом."}
+    extra = [str(k) for k in raw_value.keys() if str(k) not in ("as_of_date", "stock_load_id", "items")]
+    if extra or payload_has_order_strikes_ledger(raw_value):
+        return None, {"error": "invalid value", "message": "Полную ведомость и посторонние поля сохранять нельзя."}
+    as_of = str(raw_value.get("as_of_date") or "").strip()
+    load_id = str(raw_value.get("stock_load_id") or "").strip()
+    items_raw = raw_value.get("items")
+    if not as_of or not load_id:
+        return None, {"error": "invalid value", "message": "Нужны дата остатков и идентификатор загрузки."}
+    if not isinstance(items_raw, list) or not items_raw:
+        return None, {"error": "invalid value", "message": "Список $bulk пуст."}
+    if len(items_raw) > OS_OPS_BULK_MAX_ITEMS:
+        return None, {
+            "error": "too many ops",
+            "message": "Не больше %s вычерков в $bulk за раз." % OS_OPS_BULK_MAX_ITEMS,
+        }
+    root = payload.get("orderStrikes") if isinstance(payload, dict) else None
+    current_items = root.get("items") if isinstance(root, dict) and isinstance(root.get("items"), list) else []
+    current_for_date = [
+        row for row in current_items
+        if isinstance(row, dict) and str(row.get("stock_as_of_date") or "") == as_of
+    ]
+    current_ids = {str(row.get("strike_id") or "") for row in current_for_date}
+    seen: set[str] = set()
+    prepared: list[tuple[str, dict, str, int]] = []
+    for i, row in enumerate(items_raw):
+        if not isinstance(row, dict):
+            return None, {"error": "invalid value", "message": "Элемент $bulk[%s] должен быть объектом." % i}
+        try:
+            item_ev = int(row.get("expected_v") if row.get("expected_v") is not None else -1)
+        except (TypeError, ValueError):
+            return None, {"error": "invalid expected_v", "message": "expected_v элемента $bulk[%s] должно быть числом." % i}
+        if item_ev < 0:
+            return None, {"error": "invalid expected_v", "message": "Укажите expected_v (>= 0) для элемента $bulk[%s]." % i}
+        val = row.get("value")
+        clean, err = sanitize_order_strike_item(val, allow_confirmed_stock=True)
+        if err or not clean:
+            return None, {"error": "invalid value", "message": err or "Некорректная запись $bulk."}
+        sid = clean["strike_id"]
+        if sid in seen:
+            return None, {"error": "duplicate id", "message": "Дублирующийся strike_id в $bulk: %s" % sid}
+        seen.add(sid)
+        op_path = "orderStrikes.items." + sid
+        existing = get_path_value(payload, op_path)
+        if not isinstance(existing, dict):
+            return None, {"error": "invalid path", "message": "Вычерк для обновления остатка не найден.", "path": op_path}
+        if str(existing.get("stock_as_of_date") or "") != as_of:
+            return None, {"error": "invalid value", "message": "Вычерк не относится к дате загружаемых остатков.", "path": op_path}
+        if not _os_journal_same(existing, clean):
+            return None, {"error": "immutable", "message": "Сохранённые вычерки нельзя изменять.", "path": op_path}
+        server_v = record_version(payload, op_path)
+        if item_ev != server_v:
+            return None, {
+                "error": "conflict",
+                "message": "Запись уже изменена другим пользователем.",
+                "path": op_path,
+                "server_v": server_v,
+                "server_value": ops_public_value(op_path, existing),
+                "your_value": ops_public_value(op_path, clean),
+                "your_expected_v": item_ev,
+            }
+        clean["stock_as_of_date"] = as_of
+        clean["stock_load_id"] = load_id if clean.get("stock_loaded") is True else ""
+        prepared.append((sid, clean, op_path, item_ev))
+    if seen != current_ids:
+        return None, {
+            "error": "conflict",
+            "message": "За эту дату появились или исчезли вычерки. Загрузка остатков отклонена целиком.",
+            "path": OS_OPS_BULK_PATH,
+        }
+    uid = str(user.get("user_id") or "")
+    next_payload = _clone(payload) if isinstance(payload, dict) else {}
+    os_root = next_payload.get("orderStrikes")
+    os_root = _clone(os_root) if isinstance(os_root, dict) else {"items": []}
+    items = _clone(os_root.get("items")) if isinstance(os_root.get("items"), list) else []
+    now = datetime.now(timezone.utc).isoformat()
+    for sid, clean, _op_path, _ev in prepared:
+        idx, _row = _list_item_by_id(items, sid, "strike_id")
+        if idx < 0:
+            return None, {"error": "invalid path", "message": "Вычерк для обновления остатка не найден."}
+        updated = _clone(items[idx])
+        for key in OS_STOCK_FIELDS:
+            updated[key] = _clone(clean.get(key))
+        updated["updated_at"] = now
+        updated["updated_by_user_id"] = uid
+        items[idx] = updated
+    os_root["items"] = items
+    next_payload["orderStrikes"] = os_root
+    for sid, _val, op_path, _ev in prepared:
+        next_payload = bump_record_meta(next_payload, op_path, uid, exclusive=True)
+    next_payload = bump_record_meta(next_payload, "orderStrikes.items", uid, exclusive=True)
+    return next_payload, None
 # Строки остатков и статусов без собственного id: адрес — смысловой ключ из существующих полей
 # (объект + неделя/дата + счёт). Тот же ключ считает клиент (frRowKey в fr-mod.js).
 FR_ROW_KEY_LISTS = ("openings", "day_closings", "period_states")
@@ -3706,6 +4175,24 @@ def get_path_value(root: Any, path: str) -> Any:
             if part == "operations" and str(item_id) == FR_OPS_BULK_SEGMENT:
                 return None
             idx, row = _list_item_by_id(cur.get(part), item_id, FR_LIST_ID_FIELDS[part])
+            if idx < 0 or not isinstance(row, dict):
+                return None
+            cur = row
+            i += 2
+            continue
+        # orderStrikes.items.<strike_id>[.…] — массив журнала, не dict/индекс.
+        if (
+            part == "items"
+            and i >= 1
+            and parts[i - 1] == "orderStrikes"
+            and isinstance(cur, dict)
+            and isinstance(cur.get("items"), list)
+            and i + 1 < len(parts)
+        ):
+            item_id = parts[i + 1]
+            if str(item_id) == FR_OPS_BULK_SEGMENT:
+                return None
+            idx, row = _list_item_by_id(cur.get("items"), item_id, "strike_id")
             if idx < 0 or not isinstance(row, dict):
                 return None
             cur = row
@@ -3951,6 +4438,37 @@ def set_path_value(root: dict, path: str, value: Any) -> dict:
             fr[list_key] = items
             out["financeRec"] = fr
             return out
+    # orderStrikes.items.<strike_id> — массив остаётся массивом. Удаление через OPS запрещено выше по стеку.
+    if len(parts) >= 3 and parts[0] == "orderStrikes" and parts[1] == "items":
+        item_id = str(parts[2] or "").strip()
+        rest = parts[3:]
+        if item_id == FR_OPS_BULK_SEGMENT or not item_id:
+            return out
+        os_raw = out.get("orderStrikes")
+        os_root = _clone(os_raw) if isinstance(os_raw, dict) else {"items": []}
+        items_raw = os_root.get("items")
+        items = _clone(items_raw) if isinstance(items_raw, list) else []
+        if not rest and value is None:
+            idx, _row = _list_item_by_id(items, item_id, "strike_id")
+            if idx >= 0:
+                items.pop(idx)
+            os_root["items"] = items
+            out["orderStrikes"] = os_root
+            return out
+        if not rest:
+            if not isinstance(value, dict):
+                return out
+            cloned = _clone(value)
+            cloned["strike_id"] = item_id
+            idx, _row = _list_item_by_id(items, item_id, "strike_id")
+            if idx >= 0:
+                items[idx] = cloned
+            else:
+                items.append(cloned)
+            os_root["items"] = items
+            out["orderStrikes"] = os_root
+            return out
+        return out
     cur = out
     for part in parts[:-1]:
         nxt = cur.get(part)
@@ -4015,6 +4533,13 @@ def prune_record_meta(payload: dict, meta: dict) -> dict:
         p = str(path)
         if get_path_value(payload, p) is not None:
             live[p] = row
+        elif (
+            p.startswith("orderStrikes.items.")
+            and p != OS_OPS_BULK_PATH
+            and row.get("deleted") is True
+        ):
+            # Tombstone вычерка нельзя считать сиротой: иначе expected_v снова 0.
+            live[p] = row
         else:
             orphans.append((p, row))
     # Живые пути никогда не выбрасываем.
@@ -4062,11 +4587,18 @@ def bump_record_meta(payload: dict, path: str, user_id: str, *, exclusive: bool 
     # после _clone это локальная копия; при exclusive — отвязываем meta от прежнего объекта.
     meta = dict(records_map(out))
     prev = record_version(out, path)
+    prev_meta = meta.get(path) if isinstance(meta.get(path), dict) else {}
     meta[path] = {
         "v": prev + 1,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "updated_by": str(user_id or "")[:120],
     }
+    if (
+        str(path).startswith("orderStrikes.items.")
+        and str(path) != OS_OPS_BULK_PATH
+        and prev_meta.get("deleted") is True
+    ):
+        meta[path]["deleted"] = True
     if not _RECORD_META_PRUNE_DEFERRED.get():
         meta = prune_record_meta(out, meta)
     out[WT_RECORDS_KEY] = meta
@@ -4128,6 +4660,7 @@ WT_OPS_TRACKED_TOPS = frozenset(
         "deptRevisions",
         "orgStructure",
         "customerReturns",
+        "orderStrikes",
         "management",
         "workspaces",
         # Админ/справочники — тоже leaf-op, чтобы не тащить широкий PUT.
@@ -4328,6 +4861,21 @@ def _collect_changed_op_paths(before: Any, after: Any) -> list[str]:
                 # Гранулярность — запись целиком (так её пишет OPS по id), не отдельные поля.
                 if not _same(lrow, rrow):
                     changed.append(f"financeRec.{list_key}.{oid}")
+            return
+
+        # orderStrikes.items — по strike_id, не целиком массив.
+        if path == "orderStrikes.items":
+            left_list = left if isinstance(left, list) else []
+            right_list = right if isinstance(right, list) else []
+            ids_os: set[str] = set()
+            for row in list(left_list) + list(right_list):
+                if isinstance(row, dict) and row.get("strike_id") not in (None, ""):
+                    ids_os.add(str(row.get("strike_id")))
+            for sid in ids_os:
+                _, lrow = _list_item_by_id(left_list, sid, "strike_id")
+                _, rrow = _list_item_by_id(right_list, sid, "strike_id")
+                if not _same(lrow, rrow):
+                    changed.append(f"orderStrikes.items.{sid}")
             return
 
         # financeRec.{openings|day_closings|period_states} — по смысловому ключу строки.
@@ -4632,6 +5180,16 @@ def ops_path_allowed(user: dict | None, path: str, payload: dict | None = None) 
         return user_has_perm(user, "orgStructure", "edit")
     if top == "customerReturns":
         return user_has_perm(user, "customerReturns", "edit")
+    if top == "orderStrikes":
+        if not user_in_order_strikes_territory(user):
+            return False
+        if len(parts) < 3 or parts[1] != "items":
+            return False
+        if parts[2] == FR_OPS_BULK_SEGMENT:
+            return user_can_stock_order_strikes(user)
+        if not OS_ID_RE.match(str(parts[2] or "")):
+            return False
+        return user_can_edit_order_strikes(user) or user_can_stock_order_strikes(user)
     if top == "management":
         if len(parts) < 2:
             return _can_write_any_management(user)
@@ -4887,6 +5445,16 @@ def _bump_fr_changed_children(before: dict, after: dict, list_key: str, uid: str
 
 def _bulk_result_items(payload: dict, path: str, raw_value: Any) -> list[dict] | None:
     """Для $bulk: версии и значения каждой операции — клиенту для expected_v последующих правок."""
+    if path == OS_OPS_BULK_PATH and isinstance(raw_value, dict) and isinstance(raw_value.get("items"), list):
+        out_os: list[dict] = []
+        for row in raw_value.get("items") or []:
+            val = row.get("value") if isinstance(row, dict) else None
+            sid = str((val or {}).get("strike_id") or "").strip() if isinstance(val, dict) else ""
+            if not sid:
+                continue
+            op_path = "orderStrikes.items." + sid
+            out_os.append({"path": op_path, "record_v": record_version(payload, op_path)})
+        return out_os
     if path != FR_OPS_BULK_PATH or not isinstance(raw_value, list):
         return None
     out: list[dict] = []
@@ -4962,9 +5530,79 @@ def apply_state_op(payload: dict, op: dict, user: dict) -> tuple[dict | None, di
         if bulk_err is not None:
             return None, bulk_err
         return (applied if applied is not None else payload), None
+    if path == OS_OPS_BULK_PATH:
+        applied, bulk_err = apply_order_strikes_bulk(payload, your_value, user)
+        if bulk_err is not None:
+            return None, bulk_err
+        return (applied if applied is not None else payload), None
 
     server_v = record_version(payload, path)
     server_value = get_path_value(payload, path)
+    os_parts = path.split(".")
+    if os_parts and os_parts[0] == "orderStrikes":
+        if path != OS_OPS_BULK_PATH and (len(os_parts) != 3 or os_parts[1] != "items"):
+            return None, {"error": "invalid path", "message": "Вычерки пишутся только по strike_id."}
+        existing_os = get_path_value(payload, path)
+        can_stock = user_can_stock_order_strikes(user)
+        can_edit = user_can_edit_order_strikes(user)
+        strike_id = os_parts[2]
+        if your_value is None:
+            if not can_edit:
+                return None, {"error": "forbidden", "message": "Недостаточно прав для удаления вычерка.", "path": path}
+            if not isinstance(existing_os, dict):
+                return None, {"error": "invalid path", "message": "Вычерк для удаления не найден.", "path": path}
+        else:
+            clean, clean_err = sanitize_order_strike_item(
+                your_value, allow_confirmed_stock=True if isinstance(existing_os, dict) else can_stock
+            )
+            if clean_err or not clean:
+                return None, {"error": "invalid value", "message": clean_err or "Некорректная запись вычерка.", "path": path}
+            if str(clean.get("strike_id") or "") != strike_id:
+                return None, {"error": "invalid value", "message": "strike_id в теле должен совпадать с путём.", "path": path}
+            if isinstance(existing_os, dict):
+                journal_changed = not _os_journal_same(existing_os, clean)
+                stock_changed = not _os_stock_same(existing_os, clean)
+                if journal_changed:
+                    if not can_edit:
+                        return None, {
+                            "error": "forbidden",
+                            "message": "Недостаточно прав для исправления вычерка.",
+                            "path": path,
+                        }
+                    edited, edit_err = apply_order_strike_journal_edit(existing_os, clean)
+                    if edit_err or not edited:
+                        return None, {
+                            "error": "invalid value",
+                            "message": edit_err or "Некорректное исправление вычерка.",
+                            "path": path,
+                        }
+                    clean = edited
+                elif stock_changed:
+                    if not can_stock:
+                        return None, {
+                            "error": "forbidden",
+                            "message": "Подтверждённые остатки может записывать только сотрудник с правом загрузки остатков.",
+                            "path": path,
+                        }
+                elif not can_stock and not can_edit:
+                    return None, {"error": "forbidden", "message": "Недостаточно прав для этой записи.", "path": path}
+                if journal_changed:
+                    # Правка журнала не переносит клиентский остаток: серверная копия важнее.
+                    for key in OS_STOCK_FIELDS:
+                        clean[key] = _clone(existing_os.get(key))
+            else:
+                if order_strike_is_deleted(payload, strike_id):
+                    return None, {
+                        "error": "immutable",
+                        "message": "Удалённый вычерк нельзя восстановить.",
+                        "path": path,
+                    }
+                if not can_edit:
+                    return None, {"error": "forbidden", "message": "Недостаточно прав для внесения вычерков.", "path": path}
+            your_value = clean
+            op = dict(op)
+            op["value"] = clean
+
     if expected_v != server_v:
         return None, {
             "error": "conflict",
@@ -5146,7 +5784,19 @@ def apply_state_op(payload: dict, op: dict, user: dict) -> tuple[dict | None, di
     if path == "users" or path.startswith("users."):
         next_payload = hash_pins_in_payload(next_payload, payload)
     # set_path_value уже сделал полный _clone — второй полный clone в bump не нужен.
+    os_del_parts = path.split(".")
+    os_deleted = (
+        your_value is None
+        and len(os_del_parts) == 3
+        and os_del_parts[0] == "orderStrikes"
+        and os_del_parts[1] == "items"
+        and os_del_parts[2] != FR_OPS_BULK_SEGMENT
+    )
+    if os_deleted:
+        next_payload = mark_order_strike_deleted(next_payload, os_del_parts[2])
     next_payload = bump_record_meta(next_payload, path, uid, exclusive=True)
+    if os_deleted:
+        next_payload = bump_record_meta(next_payload, "orderStrikes.items", uid, exclusive=True)
     # Финконтроль: связь версий корня списка и записей по id (без тихого wipe).
     fr_child = _fr_list_root_of(path)
     if fr_child is not None:
@@ -7071,6 +7721,10 @@ def prepare_put_payload(current: dict, incoming: dict, user: dict) -> tuple[dict
     # Новые дубли ID блокируем; исторические (уже в current) — нет.
     if employee_id_put_denied(current, incoming):
         return None, "duplicate_employee_id"
+    if any(str(k) in OS_LEDGER_KEYS for k in incoming.keys()):
+        return None, "order_strikes:Полную ведомость остатков сохранять нельзя."
+    if "orderStrikes" in incoming and payload_has_order_strikes_ledger(incoming.get("orderStrikes")):
+        return None, "order_strikes:Полную ведомость остатков сохранять нельзя."
     create_conflict = _metric_catalog_put_create_conflict(current, incoming)
     if create_conflict:
         return None, "metric_id_conflict:" + create_conflict
@@ -7114,6 +7768,8 @@ def prepare_put_payload(current: dict, incoming: dict, user: dict) -> tuple[dict
         stored = _fr_lists_put_apply(stored, fr_plans)
         stored = sync_record_versions_after_put(current, stored, user)
         return stored, None
+    except OrderStrikesPutError as os_err:
+        return None, "order_strikes:" + str(os_err.message or os_err)
     except OverlayListKeyAmbiguous as amb:
         return None, "overlay_ambiguous:%s:%s" % (amb.key_name, amb.key_value)
     except KpiListMergeError as kpi_err:
@@ -7317,6 +7973,12 @@ def filter_wt_records_meta(payload: dict, filtered: dict, _user: dict | None = N
         row: dict[str, Any] = {"v": ver}
         if meta.get("updated_at") not in (None, ""):
             row["updated_at"] = meta.get("updated_at")
+        if (
+            norm.startswith("orderStrikes.items.")
+            and norm != OS_OPS_BULK_PATH
+            and meta.get("deleted") is True
+        ):
+            row["deleted"] = True
         out[norm] = row
     return out
 
@@ -7462,6 +8124,8 @@ def filter_state_payload(payload: dict, user: dict) -> dict:
         out["orgStructure"] = drop_closed_fields(payload.get("orgStructure"), allow_salary, allow_finance)
     if user_has_perm(user, "customerReturns", "view") and "customerReturns" in payload:
         out["customerReturns"] = drop_closed_fields(payload.get("customerReturns"), allow_salary, allow_finance)
+    if user_can_view_order_strikes(user) and "orderStrikes" in payload:
+        out["orderStrikes"] = sanitize_order_strikes_root(payload.get("orderStrikes"))
     # Версии точечных путей — только внутри уже разрешённых веток (без чужих данных).
     records = filter_wt_records_meta(payload, out, user)
     if records:
@@ -8460,6 +9124,14 @@ def handle_put_state(environ):
                 "message": "Удаление сотрудников доступно только владельцу программы.",
             },
             "403 Forbidden",
+        )
+    if denied and str(denied).startswith("order_strikes:"):
+        return json_bytes(
+            {
+                "error": "order_strikes_rejected",
+                "message": str(denied).split(":", 1)[1] or "Сохранение вычерков отклонено.",
+            },
+            "400 Bad Request",
         )
     if denied and denied.startswith("fr_conflict:"):
         list_key = denied.split(":", 1)[1]

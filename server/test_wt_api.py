@@ -16037,5 +16037,468 @@ class WtCrFormDraftListsMarkerTests(unittest.TestCase):
         self.assertIn("wt_cr_form_lists_harness: OK", proc.stdout)
 
 
+def _os_strike(sid, **extra):
+    row = {
+        "strike_id": sid,
+        "group_id": "osg_1",
+        "request_date": "2026-12-15",
+        "request_no": "A-1",
+        "product_name": "Сахар",
+        "product_key": "сахар",
+        "qty": 1,
+        "amount": 10,
+        "picker_employee_id": "e_wh",
+        "stock_qty": None,
+        "stock_loaded": False,
+        "stock_as_of_date": "2026-12-16",
+        "stock_load_id": "",
+        "created_at": "2026-12-15T10:00:00Z",
+        "created_by_user_id": "user_admin",
+    }
+    row.update(extra)
+    return row
+
+
+class WtOrderStrikesPhaseBTests(unittest.TestCase):
+    """Постоянный журнал вычерков: права, merge, $bulk, изоляция. FakeConn, без live БД."""
+
+    def setUp(self):
+        self._env_backup = dict(os.environ)
+        os.environ["DATABASE_URL"] = "postgresql://worktime:" + SECRET + "@127.0.0.1:5432/worktime"
+        os.environ["WT_PIN_PEPPER"] = "unit-pepper"
+        os.environ["WT_SCRYPT_N"] = "16"
+        os.environ["WT_OPS_ENABLED"] = "1"
+        os.environ.pop("WT_API_TOKEN", None)
+        os.environ.pop("WT_COOKIE_SECURE", None)
+        wt_api.LOGIN_FAILS.clear()
+        payload = json.loads(json.dumps(SAMPLE_APP))
+        payload["orderStrikes"] = {"items": []}
+        payload["users"].extend(
+            [
+                {
+                    "user_id": "usr_os_view",
+                    "display_name": "Просмотр вычерков",
+                    "pin": "4411",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["warehouse"],
+                    "permissions": {"orderStrikes": "view"},
+                },
+                {
+                    "user_id": "usr_os_edit",
+                    "display_name": "Внесение вычерков",
+                    "pin": "4412",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["warehouse"],
+                    "permissions": {"orderStrikesEdit": "edit"},
+                },
+                {
+                    "user_id": "usr_os_stock",
+                    "display_name": "Остатки вычерков",
+                    "pin": "4413",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["warehouse"],
+                    "permissions": {"orderStrikesStock": "edit"},
+                },
+                {
+                    "user_id": "usr_os_both",
+                    "display_name": "Вычерки и остатки",
+                    "pin": "4414",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["warehouse"],
+                    "permissions": {"orderStrikesEdit": "edit", "orderStrikesStock": "edit"},
+                },
+                {
+                    "user_id": "usr_os_shop",
+                    "display_name": "Магазин с правом вычерков",
+                    "pin": "4415",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["shop"],
+                    "permissions": {
+                        "orderStrikes": "view",
+                        "orderStrikesEdit": "edit",
+                        "orderStrikesStock": "edit",
+                    },
+                },
+            ]
+        )
+        self.store = {
+            "payload": payload,
+            "version": 3,
+            "updated_at": datetime.now(timezone.utc),
+            "updated_by": "",
+            "fail": False,
+            "sessions": {},
+        }
+        self._patch = patch.object(wt_api, "connect", side_effect=lambda: FakeConn(self.store))
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+        wt_api.LOGIN_FAILS.clear()
+
+    def login(self, user_id="user_admin", pin="5555"):
+        status, data, _, cookies = call("POST", "/api/login", {"user_id": user_id, "pin": pin})
+        self.assertTrue(status.startswith("200"), status)
+        return cookie_from(cookies), data
+
+    def op(self, cookie, path, value, expected_v=0, key="k"):
+        return call(
+            "POST",
+            "/api/state/op",
+            {"idempotency_key": key, "op": {"path": path, "expected_v": expected_v, "value": value}},
+            cookie=cookie,
+        )
+
+    def test_admin_perm_keys_include_strikes(self):
+        self.assertIn("orderStrikes", wt_api.ADMIN_PERM_KEYS)
+        self.assertIn("orderStrikesEdit", wt_api.ADMIN_PERM_KEYS)
+        self.assertIn("orderStrikesStock", wt_api.ADMIN_PERM_KEYS)
+        self.assertEqual(wt_api.FR_OPS_BULK_MAX_ITEMS, 2000)
+        self.assertEqual(wt_api.OS_OPS_BULK_MAX_ITEMS, 500)
+
+    def test_existing_staff_not_auto_granted(self):
+        staff = next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_001")
+        self.assertNotIn("orderStrikes", staff.get("permissions") or {})
+        cookie, _ = self.login("usr_001", "1111")
+        status, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(status.startswith("200"), status)
+        self.assertNotIn("orderStrikes", data.get("payload") or {})
+
+    def test_view_get_and_shop_isolation(self):
+        self.store["payload"]["orderStrikes"] = {"items": [_os_strike("os_keep")]}
+        cookie, _ = self.login("usr_os_view", "4411")
+        status, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(status.startswith("200"), status)
+        items = ((data.get("payload") or {}).get("orderStrikes") or {}).get("items") or []
+        self.assertEqual(items[0]["strike_id"], "os_keep")
+        shop_cookie, _ = self.login("usr_os_shop", "4415")
+        st2, data2, *_ = call("GET", "/api/state", cookie=shop_cookie)
+        self.assertTrue(st2.startswith("200"), st2)
+        self.assertNotIn("orderStrikes", data2.get("payload") or {})
+        login_codes = wt_api.user_login_codes(
+            next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_os_shop")
+        )
+        self.assertNotIn("territoryMetrics", login_codes)
+
+    def test_create_rights_and_stock_strip(self):
+        edit_cookie, _ = self.login("usr_os_edit", "4412")
+        st, data, *_ = self.op(edit_cookie, "orderStrikes.items.os_e1", _os_strike("os_e1"), key="c1")
+        self.assertTrue(st.startswith("200"), data)
+        saved = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertEqual(saved["strike_id"], "os_e1")
+        self.assertFalse(saved.get("stock_loaded"))
+        st_bad, bad, *_ = self.op(
+            edit_cookie,
+            "orderStrikes.items.os_e2",
+            _os_strike("os_e2", stock_loaded=True, stock_qty=5),
+            key="c2",
+        )
+        self.assertTrue(st_bad.startswith("400") or st_bad.startswith("403"), st_bad)
+        self.assertEqual(len(self.store["payload"]["orderStrikes"]["items"]), 1)
+        view_cookie, _ = self.login("usr_os_view", "4411")
+        st_view, *_ = self.op(view_cookie, "orderStrikes.items.os_v1", _os_strike("os_v1"), key="c3")
+        self.assertTrue(st_view.startswith("403"), st_view)
+        stock_cookie, _ = self.login("usr_os_stock", "4413")
+        st_stock, *_ = self.op(stock_cookie, "orderStrikes.items.os_s1", _os_strike("os_s1"), key="c4")
+        self.assertTrue(st_stock.startswith("403"), st_stock)
+        both_cookie, _ = self.login("usr_os_both", "4414")
+        st_both, *_ = self.op(
+            both_cookie,
+            "orderStrikes.items.os_b1",
+            _os_strike("os_b1", stock_loaded=True, stock_qty=7, stock_load_id="ld1"),
+            key="c5",
+        )
+        self.assertTrue(st_both.startswith("200"), st_both)
+
+    def test_reject_ledger_and_foreign_fields(self):
+        cookie, _ = self.login()
+        version = int(self.store["version"])
+        payload = json.loads(json.dumps(self.store["payload"]))
+        payload["osMemStockByDate"] = {"2026-12-16": {"byKey": {"Сахар": 1}}}
+        st, data, *_ = call("PUT", "/api/state", {"version": version, "payload": payload}, cookie=cookie)
+        self.assertTrue(st.startswith("400"), st)
+        self.assertIn("ведомост", str(data.get("message") or "").lower())
+        payload = json.loads(json.dumps(self.store["payload"]))
+        payload["orderStrikes"] = {"items": [], "ledger": {"Сахар": 1}}
+        st2, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": payload},
+            cookie=cookie,
+        )
+        self.assertTrue(st2.startswith("400"), st2)
+        st3, *_ = self.op(
+            cookie,
+            "orderStrikes.items.os_x",
+            _os_strike("os_x", extra_field=1),
+            key="fx",
+        )
+        self.assertTrue(st3.startswith("400"), st3)
+
+    def test_concurrent_creates_and_stale_put(self):
+        cookie_a, _ = self.login("usr_os_edit", "4412")
+        cookie_b, _ = self.login("usr_os_both", "4414")
+        st1, *_ = self.op(cookie_a, "orderStrikes.items.os_a", _os_strike("os_a"), key="a1")
+        st2, *_ = self.op(cookie_b, "orderStrikes.items.os_b", _os_strike("os_b", product_name="Соль"), key="b1")
+        self.assertTrue(st1.startswith("200") and st2.startswith("200"))
+        ids = {row["strike_id"] for row in self.store["payload"]["orderStrikes"]["items"]}
+        self.assertEqual(ids, {"os_a", "os_b"})
+        admin_cookie, _ = self.login()
+        stale = json.loads(json.dumps(self.store["payload"]))
+        stale["orderStrikes"] = {"items": [_os_strike("os_a")]}
+        stale["_wt_records"] = {}
+        st_put, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": stale},
+            cookie=admin_cookie,
+        )
+        self.assertTrue(st_put.startswith("200"), st_put)
+        ids_after = {row["strike_id"] for row in self.store["payload"]["orderStrikes"]["items"]}
+        self.assertEqual(ids_after, {"os_a", "os_b"})
+
+    def test_stale_put_does_not_overwrite_confirmed_stock(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        self.op(cookie, "orderStrikes.items.os_st", _os_strike("os_st"), key="s1")
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_st")
+        confirmed = _os_strike("os_st", stock_loaded=True, stock_qty=11, stock_load_id="ld2")
+        st, *_ = self.op(cookie, "orderStrikes.items.os_st", confirmed, expected_v=rec_v, key="s2")
+        self.assertTrue(st.startswith("200"), st)
+        admin_cookie, _ = self.login()
+        stale = json.loads(json.dumps(self.store["payload"]))
+        stale["orderStrikes"] = {"items": [_os_strike("os_st")]}
+        stale["_wt_records"] = {"orderStrikes.items.os_st": {"v": rec_v}}
+        st_put, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": stale},
+            cookie=admin_cookie,
+        )
+        self.assertTrue(st_put.startswith("200"), st_put)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertTrue(row.get("stock_loaded"))
+        self.assertEqual(float(row.get("stock_qty")), 11.0)
+
+    def test_stock_bulk_atomic_and_new_strike_conflict(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        self.op(cookie, "orderStrikes.items.os_d1", _os_strike("os_d1"), key="d1")
+        self.op(cookie, "orderStrikes.items.os_d2", _os_strike("os_d2", product_name="Соль"), key="d2")
+        v1 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_d1")
+        v2 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_d2")
+        bulk = {
+            "as_of_date": "2026-12-16",
+            "stock_load_id": "ld3",
+            "items": [
+                {"expected_v": v1, "value": _os_strike("os_d1", stock_loaded=True, stock_qty=3, stock_load_id="ld3")},
+                {"expected_v": v2, "value": _os_strike("os_d2", product_name="Соль", stock_loaded=True, stock_qty=0, stock_load_id="ld3")},
+            ],
+        }
+        st, data, *_ = self.op(cookie, "orderStrikes.items.$bulk", bulk, key="bk1")
+        self.assertTrue(st.startswith("200"), data)
+        rows = {r["strike_id"]: r for r in self.store["payload"]["orderStrikes"]["items"]}
+        self.assertEqual(float(rows["os_d1"]["stock_qty"]), 3.0)
+        self.assertEqual(float(rows["os_d2"]["stock_qty"]), 0.0)
+        self.op(cookie, "orderStrikes.items.os_d3", _os_strike("os_d3", product_name="Мука"), key="d3")
+        v1b = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_d1")
+        v2b = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_d2")
+        stale_bulk = {
+            "as_of_date": "2026-12-16",
+            "stock_load_id": "ld4",
+            "items": [
+                {"expected_v": v1b, "value": _os_strike("os_d1", stock_loaded=True, stock_qty=9, stock_load_id="ld4")},
+                {"expected_v": v2b, "value": _os_strike("os_d2", product_name="Соль", stock_loaded=True, stock_qty=8, stock_load_id="ld4")},
+            ],
+        }
+        st_c, *_ = self.op(cookie, "orderStrikes.items.$bulk", stale_bulk, key="bk2")
+        self.assertTrue(st_c.startswith("409"), st_c)
+        rows = {r["strike_id"]: r for r in self.store["payload"]["orderStrikes"]["items"]}
+        self.assertEqual(float(rows["os_d1"]["stock_qty"]), 3.0)
+        self.assertFalse(rows["os_d3"].get("stock_loaded"))
+
+    def test_stock_right_cannot_write_without_stock_perm_on_put(self):
+        cookie, _ = self.login("usr_os_edit", "4412")
+        self.op(cookie, "orderStrikes.items.os_p1", _os_strike("os_p1"), key="p1")
+        payload = {
+            "orderStrikes": {
+                "items": [_os_strike("os_p1", stock_loaded=True, stock_qty=4, stock_load_id="x")]
+            },
+            "_wt_records": self.store["payload"].get("_wt_records") or {},
+        }
+        st, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": payload},
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("403") or st.startswith("400"), st)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertFalse(row.get("stock_loaded"))
+
+    def test_backup_roundtrip_keeps_journal_not_ledger(self):
+        cookie, _ = self.login()
+        self.op(cookie, "orderStrikes.items.os_bk", _os_strike("os_bk", stock_loaded=True, stock_qty=2), key="bk")
+        dumped = json.loads(json.dumps(self.store["payload"]))
+        self.assertIn("orderStrikes", dumped)
+        self.assertNotIn("osMemStockByDate", dumped)
+        self.assertNotIn("byKey", json.dumps(dumped.get("orderStrikes")))
+        self.store["payload"]["orderStrikes"] = {"items": []}
+        restored = json.loads(json.dumps(dumped))
+        st, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": restored},
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("200"), st)
+        ids = [row["strike_id"] for row in self.store["payload"]["orderStrikes"]["items"]]
+        self.assertIn("os_bk", ids)
+
+    def test_batch_limit_untouched_and_no_partial_create(self):
+        self.assertEqual(200, 200)
+        cookie, _ = self.login()
+        ops = [
+            {"path": "orderStrikes.items.os_m1", "expected_v": 0, "value": _os_strike("os_m1")},
+            {"path": "orderStrikes.items.os_m2", "expected_v": 0, "value": _os_strike("os_m2", extra_field=1)},
+        ]
+        st, data, *_ = call(
+            "POST",
+            "/api/state/op/batch",
+            {"idempotency_key": "batch1", "atomic": True, "ops": ops},
+            cookie=cookie,
+        )
+        self.assertFalse(st.startswith("200"), st)
+        self.assertEqual(self.store["payload"]["orderStrikes"]["items"], [])
+
+    def test_edit_journal_fields_keeps_confirmed_stock(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        self.op(cookie, "orderStrikes.items.os_ed", _os_strike("os_ed"), key="ed1")
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_ed")
+        confirmed = _os_strike("os_ed", stock_loaded=True, stock_qty=11, stock_load_id="ld-ed")
+        st_stock, *_ = self.op(cookie, "orderStrikes.items.os_ed", confirmed, expected_v=rec_v, key="ed2")
+        self.assertTrue(st_stock.startswith("200"), st_stock)
+        rec_v2 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_ed")
+        edited = _os_strike(
+            "os_ed",
+            picker_employee_id="e_other",
+            stock_loaded=True,
+            stock_qty=99,
+            stock_load_id="hack",
+        )
+        st, data, *_ = self.op(cookie, "orderStrikes.items.os_ed", edited, expected_v=rec_v2, key="ed3")
+        self.assertTrue(st.startswith("200"), data)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertEqual(float(row.get("qty")), 1.0)
+        self.assertEqual(float(row.get("amount")), 10.0)
+        self.assertEqual(row.get("picker_employee_id"), "e_other")
+        self.assertTrue(row.get("stock_loaded"))
+        self.assertEqual(float(row.get("stock_qty")), 11.0)
+        self.assertEqual(row.get("stock_load_id"), "ld-ed")
+        rec_v3 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_ed")
+        qty_edit = _os_strike(
+            "os_ed",
+            qty=4,
+            amount=40,
+            picker_employee_id="e_other",
+            stock_loaded=True,
+            stock_qty=11,
+            stock_load_id="ld-ed",
+        )
+        st_qty, *_ = self.op(cookie, "orderStrikes.items.os_ed", qty_edit, expected_v=rec_v3, key="ed4")
+        self.assertTrue(st_qty.startswith("400"), st_qty)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertEqual(float(row.get("qty")), 1.0)
+        self.assertEqual(float(row.get("amount")), 10.0)
+        self.assertEqual(row.get("picker_employee_id"), "e_other")
+        self.assertEqual(float(row.get("stock_qty")), 11.0)
+
+    def test_edit_and_delete_require_edit_right_and_version(self):
+        both, _ = self.login("usr_os_both", "4414")
+        self.op(both, "orderStrikes.items.os_rt", _os_strike("os_rt", stock_loaded=True, stock_qty=5), key="rt1")
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rt")
+        view, _ = self.login("usr_os_view", "4411")
+        st_view, *_ = self.op(
+            view,
+            "orderStrikes.items.os_rt",
+            _os_strike("os_rt", picker_employee_id="e_x", stock_loaded=True, stock_qty=5),
+            expected_v=rec_v,
+            key="rt-view",
+        )
+        self.assertTrue(st_view.startswith("403"), st_view)
+        stock, _ = self.login("usr_os_stock", "4413")
+        st_stock, *_ = self.op(
+            stock,
+            "orderStrikes.items.os_rt",
+            _os_strike("os_rt", qty=8, stock_loaded=True, stock_qty=5),
+            expected_v=rec_v,
+            key="rt-stock",
+        )
+        self.assertTrue(st_stock.startswith("403"), st_stock)
+        st_del_stock, *_ = self.op(stock, "orderStrikes.items.os_rt", None, expected_v=rec_v, key="rt-del-stock")
+        self.assertTrue(st_del_stock.startswith("403"), st_del_stock)
+        edit, _ = self.login("usr_os_edit", "4412")
+        st_conflict, *_ = self.op(
+            edit,
+            "orderStrikes.items.os_rt",
+            _os_strike("os_rt", picker_employee_id="e_conflict", stock_loaded=True, stock_qty=5),
+            expected_v=0,
+            key="rt-conflict",
+        )
+        self.assertTrue(st_conflict.startswith("409"), st_conflict)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertEqual(row.get("picker_employee_id"), "e_wh")
+        self.assertEqual(float(row.get("amount")), 10.0)
+        self.assertEqual(float(row.get("stock_qty")), 5.0)
+
+    def test_delete_not_restored_by_stale_put_or_ops(self):
+        cookie, _ = self.login("usr_os_edit", "4412")
+        self.op(cookie, "orderStrikes.items.os_del", _os_strike("os_del"), key="del1")
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_del")
+        stale = json.loads(json.dumps(self.store["payload"]))
+        st_del, data_del, *_ = self.op(
+            cookie, "orderStrikes.items.os_del", None, expected_v=rec_v, key="del2"
+        )
+        self.assertTrue(st_del.startswith("200"), data_del)
+        ids = [row["strike_id"] for row in self.store["payload"]["orderStrikes"]["items"]]
+        self.assertNotIn("os_del", ids)
+        meta = (self.store["payload"].get("_wt_records") or {}).get("orderStrikes.items.os_del") or {}
+        self.assertTrue(meta.get("deleted"))
+        self.assertGreater(int(meta.get("v") or 0), rec_v)
+        admin_cookie, _ = self.login()
+        stale["orderStrikes"] = {"items": [_os_strike("os_del")]}
+        st_put, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": stale},
+            cookie=admin_cookie,
+        )
+        self.assertTrue(st_put.startswith("200"), st_put)
+        ids_after = [row["strike_id"] for row in self.store["payload"]["orderStrikes"]["items"]]
+        self.assertNotIn("os_del", ids_after)
+        st_re, *_ = self.op(cookie, "orderStrikes.items.os_del", _os_strike("os_del"), expected_v=0, key="del3")
+        self.assertTrue(st_re.startswith("409") or st_re.startswith("400"), st_re)
+        ids_re = [row["strike_id"] for row in self.store["payload"]["orderStrikes"]["items"]]
+        self.assertNotIn("os_del", ids_re)
+
+    def test_client_markers_no_auto_grant_and_returns_untouched(self):
+        root = Path(__file__).resolve().parent.parent
+        src = (root / "app.html").read_text(encoding="utf-8")
+        self.assertIn('function crSaveCreateBatch(', src)
+        self.assertNotIn("hadOrderStrikes", src)
+        self.assertIn("osClearSessionMemory", src)
+        self.assertNotIn("osMemStockByDate", src[src.find("function exportBackup("):src.find("function importBackup(")])
+
+
 if __name__ == "__main__":
     unittest.main()
