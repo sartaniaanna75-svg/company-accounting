@@ -8941,6 +8941,18 @@ def handle_me(environ):
     return json_bytes({"user": public_session_user(user)})
 
 
+def payload_without_server_idempotency(payload: dict) -> dict:
+    """
+    Поверхностная копия payload без _wt_idempotency для ответа клиенту.
+    Исходный dict и содержимое кеша в БД не изменяются.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    out = dict(payload)
+    out.pop(WT_IDEMPOTENCY_KEY, None)
+    return out
+
+
 def handle_get_state(environ):
     user_id, err = require_session(environ)
     if err:
@@ -8956,7 +8968,8 @@ def handle_get_state(environ):
         return json_bytes({"error": "unauthorized"}, "401 Unauthorized")
     safe = dict(state)
     if is_app_admin(user):
-        safe["payload"] = strip_secrets(payload)
+        # Служебный OPS-кеш остаётся в JSONB; в браузер не отдаём (как у filter сотрудника).
+        safe["payload"] = strip_secrets(payload_without_server_idempotency(payload))
     else:
         safe["payload"] = filter_state_payload(payload, user)
     # Админ обходит filter_state_payload — GET-only срезы для СПУ иначе не попадают в ответ.

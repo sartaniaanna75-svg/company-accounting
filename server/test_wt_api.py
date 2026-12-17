@@ -15631,6 +15631,42 @@ class WtSpuFinrecAdminGetStateTests(unittest.TestCase):
         self.assertIn("financeRec", payload)
         self.assertNotIn("operations", slice_)
 
+    def test_admin_get_state_omits_idempotency_keeps_server_bag(self):
+        """Админский GET не отдаёт _wt_idempotency; кеш в store (БД) не трогаем."""
+        bag = {
+            "k1": {"at": "2026-12-01T00:00:00+00:00", "result": {"ok": True, "value": "x" * 1000}},
+            "k2": {"at": "2026-12-02T00:00:00+00:00", "result": {"ok": True}},
+        }
+        self.store["payload"]["_wt_idempotency"] = json.loads(json.dumps(bag))
+        self.store["payload"]["_wt_records"] = {"shopMetrics.facts.x": {"v": 3}}
+        cookie, _ = self.login("user_admin", "5555")
+        status, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(status.startswith("200"), status)
+        payload = data.get("payload") or {}
+        self.assertNotIn("_wt_idempotency", payload)
+        self.assertIn("_wt_records", payload)
+        self.assertEqual(int((payload["_wt_records"].get("shopMetrics.facts.x") or {}).get("v") or 0), 3)
+        # Исходный payload в store не изменён.
+        self.assertEqual(self.store["payload"].get("_wt_idempotency"), bag)
+
+    def test_admin_put_without_idempotency_preserves_server_bag(self):
+        """PUT админа без ключа _wt_idempotency не затирает серверный кеш."""
+        bag = {"keep": {"at": "t", "result": {"ok": True, "n": 42}}}
+        self.store["payload"]["_wt_idempotency"] = json.loads(json.dumps(bag))
+        self.store["payload"]["_wt_records"] = {"navLayouts": {"v": 1}}
+        cookie, _ = self.login("user_admin", "5555")
+        incoming = json.loads(json.dumps(self.store["payload"]))
+        incoming.pop("_wt_idempotency", None)
+        status, data, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": incoming},
+            cookie=cookie,
+        )
+        self.assertTrue(status.startswith("200"), status)
+        self.assertEqual(data.get("ok"), True)
+        self.assertEqual(self.store["payload"].get("_wt_idempotency"), bag)
+
     def test_spu_staff_get_state_slice_without_finance_ops(self):
         self._merge_fr_into_store()
         self.add_user({
