@@ -53,7 +53,9 @@ assert(extractFn(APP, "crParseProductQtyLine").indexOf("nums.length >= 2") !== -
   "osProductKey", "osStockNameKey", "osLooksLikeQty", "osIsPasteHeaderLine", "osMapParsedNums",
   "osParseProductQtyLine", "osParsePasteBlock", "osNextAsOfDate", "osStockConfirmedPositive",
   "osJournalFiltered", "osJournalTotals", "osRuDateToIso", "osStockPeriodFromMatrix",
-  "osIsStockServiceName", "osIsStockWarehouseHeader", "osParseStockMatrix",
+  "osIsStockServiceName", "osNormStockHeaderLabel", "osIsStockNomenclatureHeaderLabel",
+  "osIsStockOpeningHeaderLabel", "osFindStockHeaderCols", "osIsStockWarehouseHeader",
+  "osParseStockMatrix",
   "osResetStockForDate", "osApplyStockToItem", "osApplyStockForDate", "osCommitStockLoad",
   "ensureOrderStrikes", "osJournalItems"
 ].forEach(function (name) {
@@ -157,6 +159,52 @@ const twoWh = stockMatrix("16.12.2026 - 16.12.2026", "Магазин", [{ name: 
 twoWh[20] = ["Склад2"];
 const twoParsed = osParseStockMatrix(twoWh, "2026-12-15");
 assert(!twoParsed.ok, "two warehouses rejected");
+assert(twoParsed.error.indexOf("несколько складов") !== -1, "two warehouses error text");
+
+function stockMatrixTerritory(period, products) {
+  const rows = [];
+  rows[1] = ["Остатки товаров на складах"];
+  rows[3] = ["Параметры:", "", "Период: " + period];
+  rows[6] = ["Номенклатура", "", "", "Начальный остаток", "", "Приход", "", "Расход", "Конечный остаток"];
+  products.forEach(function (p, i) {
+    const row = [];
+    row[0] = p.name;
+    row[3] = p.opening;
+    row[8] = p.end != null ? p.end : p.opening;
+    rows[7 + i] = row;
+  });
+  return rows;
+}
+
+const territoryOk = osParseStockMatrix(stockMatrixTerritory("17.12.2026 - 17.12.2026", [
+  { name: " ACTIVE гель д/стирки 1,5л", opening: "16", end: "10" },
+  { name: "Сахар песок", opening: "8", end: "8" }
+]), "2026-12-16");
+assert(territoryOk.ok, "territory compact parse ok: " + (territoryOk.error || ""));
+assert(territoryOk.byKey["ACTIVE гель д/стирки 1,5л"] === 16, "territory uses opening D not ending I");
+assert(territoryOk.byKey["Сахар песок"] === 8, "territory second product");
+assert(!osIsStockWarehouseHeader(["ACTIVE гель д/стирки 1,5л", "", "", "16"], 0), "territory product row is not warehouse");
+
+const noHeader = osParseStockMatrix([
+  ["Параметры:", "", "Период: 17.12.2026 - 17.12.2026"],
+  ["Товар", "Остаток"]
+], "2026-12-16");
+assert(!noHeader.ok && noHeader.error.indexOf("номенклатуры") !== -1, "missing nomenclature header");
+
+const noOpening = osParseStockMatrix([
+  ["Параметры:", "", "Период: 17.12.2026 - 17.12.2026"],
+  ["Номенклатура", "Конечный остаток"],
+  ["Сахар", "5"]
+], "2026-12-16");
+assert(!noOpening.ok && noOpening.error.indexOf("начального остатка") !== -1, "missing opening header");
+
+const ambHeader = [
+  ["Параметры:", "", "Период: 17.12.2026 - 17.12.2026"],
+  ["Номенклатура", "Номенклатура", "Начальный остаток"],
+  ["Сахар", "", "1"]
+];
+const ambParsed = osParseStockMatrix(ambHeader, "2026-12-16");
+assert(!ambParsed.ok && ambParsed.error.indexOf("неоднозначн") !== -1, "ambiguous nomenclature rejected");
 
 global.appData = {
   orderStrikes: {

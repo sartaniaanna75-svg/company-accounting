@@ -88,7 +88,9 @@ assert(extractFn(APP, "osClearSessionMemory").indexOf("osMemStockByDate = {}") !
   "osProductKey", "osStockNameKey", "osLooksLikeQty", "osIsPasteHeaderLine", "osMapParsedNums",
   "osParseProductQtyLine", "osParsePasteBlock", "osNextAsOfDate", "osStockConfirmedPositive",
   "osJournalFiltered", "osJournalTotals", "osRuDateToIso", "osStockPeriodFromMatrix",
-  "osIsStockServiceName", "osIsStockWarehouseHeader", "osParseStockMatrix",
+  "osIsStockServiceName", "osNormStockHeaderLabel", "osIsStockNomenclatureHeaderLabel",
+  "osIsStockOpeningHeaderLabel", "osFindStockHeaderCols", "osIsStockWarehouseHeader",
+  "osParseStockMatrix",
   "osResetStockForDate", "osApplyStockToItem", "osApplyStockForDate", "osCommitStockLoad",
   "ensureOrderStrikes", "osJournalItems", "osBuildStockReloadRows",
   "osSoftKeepJournalAfterMerge"
@@ -124,6 +126,15 @@ const parsedOk = osParseStockMatrix(stockMatrix("16.12.2026 - 16.12.2026", "Ма
   { name: "Сахар", m: "5" }
 ]), "2026-12-15");
 assert(parsedOk.ok, "stock parse ok");
+
+const territoryCompact = [];
+territoryCompact[1] = ["Остатки товаров на складах"];
+territoryCompact[3] = ["Параметры:", "", "Период: 17.12.2026 - 17.12.2026"];
+territoryCompact[6] = ["Номенклатура", "", "", "Начальный остаток", "", "Приход", "", "Расход", "Конечный остаток"];
+territoryCompact[7] = ["Товар Территория", "", "", "12", "", "", "", "", "7"];
+const territoryParsed = osParseStockMatrix(territoryCompact, "2026-12-16");
+assert(territoryParsed.ok, "phase_b territory parse: " + (territoryParsed.error || ""));
+assert(territoryParsed.byKey["Товар Территория"] === 12, "phase_b territory opening not ending");
 
 global.appData = {
   orderStrikes: {

@@ -69954,10 +69954,71 @@ function osIsStockServiceName(name) {
         || s === "артикул";
 }
 
-function osIsStockWarehouseHeader(row) {
+function osNormStockHeaderLabel(text) {
+    return osStockNameKey(text).toLowerCase();
+}
+
+function osIsStockNomenclatureHeaderLabel(label) {
+    return label === "номенклатура";
+}
+
+function osIsStockOpeningHeaderLabel(label) {
+    if (!label) return false;
+    if (label === "начальный остаток") return true;
+    if (label.indexOf("конечн") !== -1) return false;
+    return label.indexOf("начальн") !== -1 && label.indexOf("остат") !== -1;
+}
+
+function osFindStockHeaderCols(matrix) {
+    const rows = matrix || [];
+    const full = [];
+    let sawNameOnly = false;
+    let sawOpeningOnly = false;
+    const scanLimit = Math.min(rows.length, 30);
+    for (let r = 0; r < scanLimit; r++) {
+        const row = rows[r] || [];
+        const nameIdxs = [];
+        const openIdxs = [];
+        for (let c = 0; c < row.length; c++) {
+            const lab = osNormStockHeaderLabel(row[c]);
+            if (!lab) continue;
+            if (osIsStockNomenclatureHeaderLabel(lab)) nameIdxs.push(c);
+            if (osIsStockOpeningHeaderLabel(lab)) openIdxs.push(c);
+        }
+        if (!nameIdxs.length && !openIdxs.length) continue;
+        if (nameIdxs.length > 1 || openIdxs.length > 1) {
+            return { ok: false, error: "В файле неоднозначные заголовки номенклатуры или начального остатка." };
+        }
+        if (nameIdxs.length === 1 && openIdxs.length === 1) {
+            if (nameIdxs[0] === openIdxs[0]) {
+                return { ok: false, error: "В файле неоднозначные заголовки номенклатуры или начального остатка." };
+            }
+            full.push({ rowIndex: r, nameCol: nameIdxs[0], openingCol: openIdxs[0] });
+            continue;
+        }
+        if (nameIdxs.length === 1) sawNameOnly = true;
+        if (openIdxs.length === 1) sawOpeningOnly = true;
+    }
+    if (full.length > 1) {
+        return { ok: false, error: "В файле неоднозначные заголовки номенклатуры или начального остатка." };
+    }
+    if (full.length === 1) {
+        return { ok: true, rowIndex: full[0].rowIndex, nameCol: full[0].nameCol, openingCol: full[0].openingCol, error: "" };
+    }
+    if (sawNameOnly && !sawOpeningOnly) {
+        return { ok: false, error: "В файле не найден заголовок начального остатка." };
+    }
+    if (sawOpeningOnly && !sawNameOnly) {
+        return { ok: false, error: "В файле не найден заголовок номенклатуры." };
+    }
+    return { ok: false, error: "В файле не найден заголовок номенклатуры." };
+}
+
+function osIsStockWarehouseHeader(row, nameCol) {
+    const nc = nameCol == null ? 2 : nameCol;
     const a = osStockNameKey(row && row[0]);
-    const c = osStockNameKey(row && row[2]);
-    if (!a || c) return false;
+    const nameCell = osStockNameKey(row && row[nc]);
+    if (!a || nameCell) return false;
     const low = a.toLowerCase();
     if (low === "итого" || low.indexOf("итого ") === 0 || low === "ед. изм." || low === "артикул") return false;
     if (low === "кг" || low === "шт" || low === "уп." || low === "уп") return false;
@@ -69975,22 +70036,22 @@ function osParseStockMatrix(matrix, requestDate) {
     if (period.from !== expected) {
         return { ok: false, error: "Дата отчёта должна быть следующим днём после даты заявок." };
     }
+    const header = osFindStockHeaderCols(matrix);
+    if (!header.ok) return { ok: false, error: header.error || "В файле не найден заголовок номенклатуры." };
+    const nameCol = header.nameCol;
+    const openingCol = header.openingCol;
+    const headerRow = header.rowIndex;
     const warehouses = [];
     const byKey = {};
-    let headerSeen = false;
-    (matrix || []).forEach(function (row) {
-        if (!row) return;
-        const name = osStockNameKey(row[2]);
-        if (!headerSeen) {
-            if (name.toLowerCase() === "номенклатура") headerSeen = true;
-            return;
-        }
-        if (osIsStockWarehouseHeader(row)) {
+    (matrix || []).forEach(function (row, rowIndex) {
+        if (!row || rowIndex <= headerRow) return;
+        const name = osStockNameKey(row[nameCol]);
+        if (osIsStockWarehouseHeader(row, nameCol)) {
             warehouses.push(osStockNameKey(row[0]));
             return;
         }
         if (osIsStockServiceName(name)) return;
-        const raw = row[12];
+        const raw = row[openingCol];
         if (raw == null || String(raw).trim() === "") return;
         if (!osLooksLikeQty(raw) && !Number.isFinite(Number(String(raw).replace(",", ".")))) return;
         const qty = crParseQty(raw, null);
@@ -70001,7 +70062,6 @@ function osParseStockMatrix(matrix, requestDate) {
         }
         byKey[name] = qty;
     });
-    if (!headerSeen) return { ok: false, error: "В файле не найден заголовок номенклатуры." };
     const uniqWh = [];
     warehouses.forEach(function (w) {
         if (uniqWh.indexOf(w) === -1) uniqWh.push(w);
