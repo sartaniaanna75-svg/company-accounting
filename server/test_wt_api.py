@@ -283,10 +283,19 @@ def call(method, path, body=None, token=None, cookie=None, as_json=True, session
     elif token:
         environ["HTTP_AUTHORIZATION"] = "Bearer " + token
     result = b"".join(wt_api.application(environ, start_response))
+    hdrs = captured.get("headers") or []
+    encoding = ""
+    for name, value in hdrs:
+        if str(name).lower() == "content-encoding":
+            encoding = str(value).lower().strip()
+            break
+    if encoding == "gzip" and result:
+        import gzip as _gzip
+        result = _gzip.decompress(result)
     text = result.decode("utf-8", errors="replace")
     data = json.loads(text) if as_json and result else None
     cookies = []
-    for name, value in captured.get("headers") or []:
+    for name, value in hdrs:
         if name.lower() == "set-cookie":
             cookies.append(value)
     return captured["status"], data, text, cookies
@@ -15795,6 +15804,181 @@ class WtSpuFinrecAdminGetStateTests(unittest.TestCase):
         self.assertEqual(
             data2["payload"]["spuFrTerritoryRevenueByDay"]["2026-11-12"]["opt"], 120
         )
+
+
+class WtGzipTransportTests(unittest.TestCase):
+    """Транспортный gzip крупных JSON GET /api/* — без смены бизнес-логики."""
+
+    def setUp(self):
+        self._env_backup = dict(os.environ)
+        os.environ["DATABASE_URL"] = "postgresql://worktime:" + SECRET + "@127.0.0.1:5432/worktime"
+        os.environ["WT_PIN_PEPPER"] = "unit-pepper"
+        os.environ["WT_SCRYPT_N"] = "16"
+        os.environ.pop("WT_API_TOKEN", None)
+        os.environ.pop("WT_COOKIE_SECURE", None)
+        wt_api.LOGIN_FAILS.clear()
+        # Крупный payload, чтобы GET /api/state > 1024 байт после strip.
+        fat = json.loads(json.dumps(SAMPLE_APP))
+        fat["blob"] = {"pad": "x" * 4000}
+        fat["_wt_idempotency"] = {
+            "k": {"at": "t", "result": {"ok": True, "pad": "y" * 2000}}
+        }
+        self.store = {
+            "payload": fat,
+            "version": 3,
+            "updated_at": None,
+            "updated_by": "",
+            "fail": False,
+            "sessions": {},
+        }
+        self._patch = patch.object(wt_api, "connect", side_effect=lambda: FakeConn(self.store))
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+
+    def _raw(self, method, path, cookie=None, accept_encoding=None):
+        raw = b""
+        captured = {}
+
+        def start_response(status, headers):
+            captured["status"] = status
+            captured["headers"] = headers
+
+        environ = {
+            "REQUEST_METHOD": method,
+            "PATH_INFO": path,
+            "CONTENT_LENGTH": "0",
+            "wsgi.input": BytesIO(raw),
+            "REMOTE_ADDR": "127.0.0.1",
+        }
+        if cookie:
+            environ["HTTP_COOKIE"] = cookie
+        if accept_encoding is not None:
+            environ["HTTP_ACCEPT_ENCODING"] = accept_encoding
+        body = b"".join(wt_api.application(environ, start_response))
+        hdr = {str(k).lower(): str(v) for k, v in (captured.get("headers") or [])}
+        return captured["status"], hdr, body
+
+    def test_accept_encoding_q0_rejects_gzip(self):
+        self.assertFalse(wt_api.client_accepts_gzip({"HTTP_ACCEPT_ENCODING": "gzip;q=0"}))
+        self.assertFalse(wt_api.client_accepts_gzip({"HTTP_ACCEPT_ENCODING": "gzip;q=0.0, identity"}))
+        self.assertFalse(wt_api.client_accepts_gzip({}))
+        self.assertTrue(wt_api.client_accepts_gzip({"HTTP_ACCEPT_ENCODING": "gzip"}))
+        self.assertTrue(wt_api.client_accepts_gzip({"HTTP_ACCEPT_ENCODING": "gzip;q=1, deflate"}))
+        self.assertTrue(wt_api.client_accepts_gzip({"HTTP_ACCEPT_ENCODING": "*"}))
+        self.assertFalse(wt_api.client_accepts_gzip({"HTTP_ACCEPT_ENCODING": "*;q=0"}))
+
+    def test_get_state_gzip_roundtrip_and_headers(self):
+        import gzip as _gzip
+
+        st, data, _, cookies = call("POST", "/api/login", {"user_id": "user_admin", "pin": "5555"})
+        self.assertTrue(st.startswith("200"), st)
+        cookie = cookie_from(cookies)
+        status, hdr, body = self._raw("GET", "/api/state", cookie=cookie, accept_encoding="gzip")
+        self.assertTrue(status.startswith("200"), status)
+        self.assertEqual(hdr.get("content-encoding"), "gzip")
+        self.assertIn("accept-encoding", (hdr.get("vary") or "").lower())
+        self.assertEqual(hdr.get("content-length"), str(len(body)))
+        self.assertGreaterEqual(int(hdr.get("content-length") or 0), 1)
+        plain = _gzip.decompress(body)
+        parsed = json.loads(plain.decode("utf-8"))
+        # Без Accept-Encoding — тот же JSON, без gzip
+        status2, hdr2, body2 = self._raw("GET", "/api/state", cookie=cookie, accept_encoding=None)
+        self.assertTrue(status2.startswith("200"), status2)
+        self.assertNotIn("content-encoding", hdr2)
+        self.assertEqual(plain, body2)
+        self.assertEqual(parsed, json.loads(body2.decode("utf-8")))
+        self.assertNotIn("_wt_idempotency", (parsed.get("payload") or {}))
+        self.assertLess(len(body), len(body2))
+
+    def test_gzip_q0_and_small_version_uncompressed(self):
+        st, _, _, cookies = call("POST", "/api/login", {"user_id": "user_admin", "pin": "5555"})
+        self.assertTrue(st.startswith("200"), st)
+        cookie = cookie_from(cookies)
+        status, hdr, body = self._raw(
+            "GET", "/api/state", cookie=cookie, accept_encoding="gzip;q=0, identity"
+        )
+        self.assertTrue(status.startswith("200"), status)
+        self.assertNotIn("content-encoding", hdr)
+        self.assertIn("accept-encoding", (hdr.get("vary") or "").lower())
+        self.assertGreaterEqual(len(body), wt_api.GZIP_MIN_BYTES)
+        # version маленький — даже с Accept-Encoding: gzip
+        status_v, hdr_v, body_v = self._raw(
+            "GET", "/api/state/version", cookie=cookie, accept_encoding="gzip"
+        )
+        self.assertTrue(status_v.startswith("200"), status_v)
+        self.assertNotIn("content-encoding", hdr_v)
+        self.assertIn("accept-encoding", (hdr_v.get("vary") or "").lower())
+        self.assertLess(len(body_v), wt_api.GZIP_MIN_BYTES)
+        self.assertIn("version", json.loads(body_v.decode("utf-8")))
+
+    def test_head_version_no_body_has_vary(self):
+        st, _, _, cookies = call("POST", "/api/login", {"user_id": "user_admin", "pin": "5555"})
+        self.assertTrue(st.startswith("200"), st)
+        cookie = cookie_from(cookies)
+        status, hdr, body = self._raw(
+            "HEAD", "/api/state/version", cookie=cookie, accept_encoding="gzip"
+        )
+        self.assertTrue(status.startswith("200"), status)
+        self.assertEqual(body, b"")
+        self.assertNotIn("content-encoding", hdr)
+        self.assertIn("accept-encoding", (hdr.get("vary") or "").lower())
+
+    def test_no_double_gzip_and_post_untouched(self):
+        # Уже сжатый ответ не жмём повторно
+        status, headers, body = wt_api.json_bytes({"ok": True, "pad": "z" * 2000})
+        headers = list(headers) + [("Content-Encoding", "gzip")]
+        fake_gz = b"\x1f\x8b" + b"not-real-but-marked"
+        headers = [(k, v) for k, v in headers if k.lower() != "content-length"]
+        headers.append(("Content-Length", str(len(fake_gz))))
+        st2, hdr2, body2 = wt_api.maybe_gzip_api_response(
+            {"HTTP_ACCEPT_ENCODING": "gzip"},
+            "GET",
+            status,
+            headers,
+            fake_gz,
+        )
+        self.assertEqual(body2, fake_gz)
+        enc = [v for k, v in hdr2 if k.lower() == "content-encoding"]
+        self.assertEqual(enc, ["gzip"])
+        # POST login — без Content-Encoding даже с Accept-Encoding
+        st, data, _, cookies = call(
+            "POST",
+            "/api/login",
+            {"user_id": "user_admin", "pin": "5555"},
+            environ_extra={"HTTP_ACCEPT_ENCODING": "gzip"},
+        )
+        self.assertTrue(st.startswith("200"), st)
+        self.assertIn("user", data or {})
+
+    def test_staff_get_state_with_gzip(self):
+        self.store["payload"]["users"].append(
+            {
+                "user_id": "usr_gz_staff",
+                "display_name": "StaffGz",
+                "pin": "1111",
+                "role": "user",
+                "is_active": True,
+                "departments": ["shop"],
+                "permissions": {"timesheet": "view"},
+            }
+        )
+        st, data, _, cookies = call("POST", "/api/login", {"user_id": "usr_gz_staff", "pin": "1111"})
+        self.assertTrue(st.startswith("200"), st)
+        cookie = cookie_from(cookies)
+        status, hdr, body = self._raw("GET", "/api/state", cookie=cookie, accept_encoding="gzip, deflate")
+        self.assertTrue(status.startswith("200"), status)
+        # staff filter может дать тело <1024 — тогда без gzip; иначе с gzip
+        if int(hdr.get("content-length") or 0) >= wt_api.GZIP_MIN_BYTES and hdr.get("content-encoding") == "gzip":
+            import gzip as _gzip
+            parsed = json.loads(_gzip.decompress(body).decode("utf-8"))
+        else:
+            parsed = json.loads(body.decode("utf-8"))
+        self.assertIsInstance(parsed.get("payload"), dict)
+        self.assertNotIn("_wt_idempotency", parsed.get("payload") or {})
 
 
 class WtSpuPlanUploadMarkerTests(unittest.TestCase):

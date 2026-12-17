@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import contextvars
+import gzip
 import hashlib
 import hmac
 import json
@@ -22,6 +23,9 @@ from wsgiref.simple_server import WSGIServer, make_server
 from zoneinfo import ZoneInfo
 
 MAX_BODY = 20 * 1024 * 1024
+# Транспорт: gzip крупных JSON GET/HEAD /api/* (см. maybe_gzip_api_response).
+GZIP_MIN_BYTES = 1024
+GZIP_COMPRESSLEVEL = 1
 STATE_ID = 1
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_MIME = {
@@ -189,6 +193,125 @@ def json_bytes(data: Any, status: str = "200 OK", extra: list | None = None):
     if extra:
         headers.extend(extra)
     return status, headers, body
+
+
+def _parse_accept_encoding_q(header: str) -> dict[str, float]:
+    """Разбор Accept-Encoding → {coding: q}. Пустой/битый q трактуем как 0."""
+    out: dict[str, float] = {}
+    for part in str(header or "").split(","):
+        piece = part.strip()
+        if not piece:
+            continue
+        name, _, param = piece.partition(";")
+        coding = name.strip().lower()
+        if not coding:
+            continue
+        q = 1.0
+        for token in param.split(";"):
+            token = token.strip()
+            if token.lower().startswith("q="):
+                try:
+                    q = float(token[2:].strip())
+                except ValueError:
+                    q = 0.0
+                break
+        if q < 0:
+            q = 0.0
+        if q > 1:
+            q = 1.0
+        # При дубликатах оставляем минимальный q (строже к gzip;q=0).
+        if coding in out:
+            out[coding] = min(out[coding], q)
+        else:
+            out[coding] = q
+    return out
+
+
+def client_accepts_gzip(environ: dict | None) -> bool:
+    """
+    True только если клиент явно допускает gzip с q > 0.
+    gzip;q=0 и отсутствие Accept-Encoding → False.
+    """
+    if not isinstance(environ, dict):
+        return False
+    raw = environ.get("HTTP_ACCEPT_ENCODING")
+    if raw is None or str(raw).strip() == "":
+        return False
+    qs = _parse_accept_encoding_q(str(raw))
+    if "gzip" in qs:
+        return qs["gzip"] > 0.0
+    if "*" in qs:
+        return qs["*"] > 0.0
+    return False
+
+
+def _header_values(headers: list, name: str) -> list[str]:
+    want = name.lower()
+    return [str(v) for k, v in (headers or []) if str(k).lower() == want]
+
+
+def _content_type_is_json(headers: list) -> bool:
+    for val in _header_values(headers, "Content-Type"):
+        if val.lower().split(";", 1)[0].strip() == "application/json":
+            return True
+    return False
+
+
+def _headers_with_vary_accept_encoding(headers: list) -> list:
+    """Гарантирует Vary: Accept-Encoding (и для несжатых JSON GET/HEAD)."""
+    out: list = []
+    vary_seen = False
+    for key, val in list(headers or []):
+        if str(key).lower() == "vary":
+            vary_seen = True
+            parts = [p.strip() for p in str(val).split(",") if p.strip()]
+            if not any(p.lower() == "accept-encoding" for p in parts):
+                parts.append("Accept-Encoding")
+            out.append((key, ", ".join(parts)))
+            continue
+        out.append((key, val))
+    if not vary_seen:
+        out.append(("Vary", "Accept-Encoding"))
+    return out
+
+
+def maybe_gzip_api_response(
+    environ: dict,
+    method: str,
+    status: str,
+    headers: list,
+    body: bytes,
+) -> tuple[str, list, bytes]:
+    """
+    Условный gzip для крупных JSON-ответов GET/HEAD /api/*.
+    Не трогает тела запросов, мелкие ответы, уже сжатые ответы, статику.
+    Vary: Accept-Encoding — и при сжатии, и без (согласование кодировки).
+    """
+    m = (method or "GET").upper()
+    if m not in ("GET", "HEAD"):
+        return status, headers, body
+    if not isinstance(body, (bytes, bytearray)):
+        return status, headers, body
+    if not _content_type_is_json(headers):
+        return status, headers, body
+    raw = bytes(body)
+    # Уже сжато (прокси/повтор) — тело не трогаем, Vary оставляем корректным.
+    if _header_values(headers, "Content-Encoding"):
+        return status, _headers_with_vary_accept_encoding(headers), raw
+    if len(raw) < GZIP_MIN_BYTES or not client_accepts_gzip(environ):
+        return status, _headers_with_vary_accept_encoding(headers), raw
+
+    compressed = gzip.compress(raw, compresslevel=GZIP_COMPRESSLEVEL)
+    out_headers: list = []
+    for key, val in list(headers or []):
+        lk = str(key).lower()
+        if lk in ("content-length", "content-encoding", "vary"):
+            continue
+        out_headers.append((key, val))
+    out_headers.append(("Content-Encoding", "gzip"))
+    out_headers.append(("Content-Length", str(len(compressed))))
+    out_headers.append(("Vary", "Accept-Encoding"))
+    return status, out_headers, compressed
 
 
 def read_body(environ) -> bytes:
@@ -9509,6 +9632,10 @@ def application(environ, start_response):
             status, headers, body = json_bytes({"error": "bad request"}, "400 Bad Request")
     except Exception:
         status, headers, body = json_bytes({"error": "server error"}, "500 Internal Server Error")
+
+    # Только транспорт ответов /api: крупные JSON GET/HEAD при Accept-Encoding: gzip.
+    if path.startswith("/api/"):
+        status, headers, body = maybe_gzip_api_response(environ, method, status, headers, body)
 
     start_response(status, headers)
     return [body]
