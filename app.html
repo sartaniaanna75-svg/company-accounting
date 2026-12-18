@@ -808,8 +808,60 @@
         .pf-name-pad { display: inline-block; }
         .pf-node-label { font-weight: inherit; }
         .pf-ind-name { font-weight: 400; color: #202124; }
-        .pf-pct { text-align: center; min-width: 68px; width: 68px; }
-        .pf-n { text-align: right; min-width: 72px; width: 72px; font-variant-numeric: tabular-nums; }
+        /*
+         * Числовые ячейки План–факта: специфика выше .mgmt-table td { text-align:left }
+         * (таблица: class="mgmt-table pf-table"). Иначе авто-Факт и «Выполнение, %»
+         * остаются слева, а editable План/Факт через .pf-view — справа.
+         */
+        .pf-table td.pf-n,
+        .pf-table td.pf-pct,
+        .mgmt-table.pf-table td.pf-n,
+        .mgmt-table.pf-table td.pf-pct {
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+        .pf-table td.pf-n,
+        .mgmt-table.pf-table td.pf-n {
+            min-width: 72px;
+            width: 72px;
+        }
+        .pf-table td.pf-pct,
+        .mgmt-table.pf-table td.pf-pct {
+            min-width: 68px;
+            width: 68px;
+        }
+        .pf-table td.pf-cmp-pp,
+        .pf-table td.pf-cmp-dyn,
+        .pf-table td.pf-cmp-st,
+        .mgmt-table.pf-table td.pf-cmp-pp,
+        .mgmt-table.pf-table td.pf-cmp-dyn,
+        .mgmt-table.pf-table td.pf-cmp-st {
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+        .pf-table td.pf-cmp-pp,
+        .mgmt-table.pf-table td.pf-cmp-pp { min-width: 72px; width: 72px; }
+        .pf-table td.pf-cmp-dyn,
+        .mgmt-table.pf-table td.pf-cmp-dyn { min-width: 40px; width: 40px; }
+        .pf-table td.pf-cmp-st,
+        .mgmt-table.pf-table td.pf-cmp-st { min-width: 96px; width: 96px; }
+        .pf-table .pf-view,
+        .pf-table .pf-in,
+        .mgmt-table.pf-table .pf-view,
+        .mgmt-table.pf-table .pf-in {
+            display: block;
+            width: 100%;
+            box-sizing: border-box;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+        }
+        /* Сравнение: статус динамики (не путать с цветом выполнения плана). */
+        .pf-table .pf-cmp-up { background: #ecfdf5; color: #166534; }
+        .pf-table .pf-cmp-down { background: #fef2f2; color: #991b1b; }
+        .pf-table .pf-cmp-flat { background: #f8fafc; color: #64748b; }
+        .pf-table .pf-cmp-na { background: #f8fafc; color: #94a3b8; }
         .pf-na { background: #f8fafc; color: #94a3b8; }
         .pf-head-select { width: 100%; max-width: 140px; font-size: 11px; padding: 1px 3px; }
         .pf-note { font-size: 11px; color: var(--muted); margin: 0 0 8px; }
@@ -60981,6 +61033,48 @@ function mgmtDeltaIsGood(it, delta) {
     return delta > 0;
 }
 
+/**
+ * Display-only форматтер ячеек «План–факт компании».
+ * Не мутирует исходные данные. Общий mgmtFormatValue не меняет.
+ * money / обычные числа → целые; percent / people (FTE) / days / оборачиваемость → до 2 знаков.
+ */
+function mgmtPfKeepFractionUnit(it) {
+    const unit = it && it.unit;
+    if (unit === "percent" || unit === "people" || unit === "days") return true;
+    const name = String((it && it.name) || "");
+    if (/оборачиваем/i.test(name)) return true;
+    return false;
+}
+
+function mgmtPfFormatValue(it, value, status) {
+    if (status === "one_c") return "Источник 1С не подключен";
+    if (status === "unfrozen") return "не зафиксировано";
+    if (status === "error") return "ошибка периода";
+    if (value == null || value === "") return "—";
+    const n = Number(value);
+    if (!Number.isFinite(n)) return "—";
+    const unit = it && it.unit;
+    if (unit === "money") {
+        const r = mgmtRoundDisplay(n, 0);
+        if (!Number.isFinite(r)) return "—";
+        let s = r.toLocaleString("ru-RU", {
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 0
+        });
+        if (s.charAt(0) === "-") s = "\u2212" + s.slice(1);
+        return s + " \u20BD";
+    }
+    if (unit === "percent") return mgmtFormatDisplayNumber(n, 2) + "%";
+    if (mgmtPfKeepFractionUnit(it)) return mgmtFormatDisplayNumber(n, 2);
+    return mgmtFormatDisplayNumber(n, 0);
+}
+
+function mgmtPfCmpClass(good) {
+    if (good == null) return "pf-cmp-na";
+    if (good === 0) return "pf-cmp-flat";
+    return good > 0 ? "pf-cmp-up" : "pf-cmp-down";
+}
+
 var mgmtPfEditState = null;
 
 function mgmtPfNumCell(it, weekFrom, kind, pack, canEdit, edgeCls) {
@@ -60991,7 +61085,7 @@ function mgmtPfNumCell(it, weekFrom, kind, pack, canEdit, edgeCls) {
     const title = auto && kind === "fact" ? ("Источник: " + mgmtSourcePath(it)) : "";
     const edge = edgeCls ? (" " + edgeCls) : "";
     const empty = val == null || val === "";
-    const display = empty ? "—" : mgmtFormatValue(it, val, pack.read && pack.read.status);
+    const display = empty ? "—" : mgmtPfFormatValue(it, val, pack.read && pack.read.status);
     if (canPlan || canFact) {
         const saveKind = kind === "plan" ? "plan" : "fact";
         return '<td class="pf-n' + edge + '">'
@@ -61100,7 +61194,7 @@ function mgmtPfCancelEdit() {
     const origEmpty = st.origRaw === "";
     let display = "—";
     if (!origEmpty && it) {
-        display = mgmtFormatValue(it, st.origRaw === "" ? null : st.origRaw, "");
+        display = mgmtPfFormatValue(it, st.origRaw === "" ? null : st.origRaw, "");
     } else if (!origEmpty) {
         display = st.origRaw;
     }
@@ -61123,7 +61217,7 @@ function mgmtPfCommitEdit(opts) {
         });
         const origEmpty = st.origRaw === "";
         let display = "—";
-        if (!origEmpty && itBad) display = mgmtFormatValue(itBad, st.origRaw, "");
+        if (!origEmpty && itBad) display = mgmtPfFormatValue(itBad, st.origRaw, "");
         else if (!origEmpty) display = st.origRaw;
         mgmtPfRestoreView(display, origEmpty, st.origRaw);
         mgmtPfEditState = null;
@@ -61137,7 +61231,7 @@ function mgmtPfCommitEdit(opts) {
         });
         const origEmpty = st.origRaw === "";
         let display = "—";
-        if (!origEmpty && itSame) display = mgmtFormatValue(itSame, st.origRaw, "");
+        if (!origEmpty && itSame) display = mgmtPfFormatValue(itSame, st.origRaw, "");
         else if (!origEmpty) display = st.origRaw;
         mgmtPfRestoreView(display, origEmpty, st.origRaw);
         mgmtPfEditState = null;
@@ -61152,7 +61246,7 @@ function mgmtPfCommitEdit(opts) {
     const itSave = ((appData.management && appData.management.indicators) || []).find(function (x) {
         return x && x.indicator_id === id;
     });
-    const disp = parsed.empty ? "—" : (itSave ? mgmtFormatValue(itSave, parsed.num, "") : saveRaw);
+    const disp = parsed.empty ? "—" : (itSave ? mgmtPfFormatValue(itSave, parsed.num, "") : saveRaw);
     const inputTab = !!st.inputTab;
     mgmtPfRestoreView(disp, parsed.empty, saveRaw);
     mgmtPfEditState = null;
@@ -61268,7 +61362,7 @@ function renderMgmtPlanFactHtml() {
         const good = mgmtDeltaIsGood(it, delta);
         const dyn = good == null ? "—" : (good === 0 ? "→" : (good > 0 ? "▲" : "▼"));
         const st = good == null ? "Нет данных" : (good === 0 ? "Без изменений" : (good > 0 ? "Улучшение" : "Ухудшение"));
-        const dCls = good == null ? "pf-na" : (good === 0 ? "" : (good > 0 ? "mgmt-ok" : "mgmt-bad"));
+        const dCls = mgmtPfCmpClass(good);
         const owner = it.owner_employee_id ? getEmployee(it.owner_employee_id) : headEmp;
         const pad = pfIndPad(nodeDepth);
         const cfg = typeof spuActiveConfig === "function" ? spuActiveConfig(it) : { sources: [] };
@@ -61296,19 +61390,20 @@ function renderMgmtPlanFactHtml() {
             + mgmtPfNumCell(it, w2.from, "plan", b, editOk, "pf-edge-w2")
             + mgmtPfNumCell(it, w2.from, "fact", b, editOk)
             + '<td class="pf-pct ' + mgmtPctClass(it, b.pct) + '">' + escapeHtml(mgmtFormatPct(b.pct)) + "</td>"
-            + '<td class="pf-pct pf-edge-cmp ' + dCls + '">' + escapeHtml(mgmtFormatPp(delta)) + "</td>"
-            + '<td class="pf-pct ' + dCls + '">' + dyn + "</td>"
-            + '<td class="pf-pct ' + dCls + '">' + escapeHtml(st) + "</td>"
+            + '<td class="pf-pct pf-cmp-pp pf-edge-cmp ' + dCls + '">' + escapeHtml(mgmtFormatPp(delta)) + "</td>"
+            + '<td class="pf-pct pf-cmp-dyn ' + dCls + '">' + dyn + "</td>"
+            + '<td class="pf-pct pf-cmp-st ' + dCls + '">' + escapeHtml(st) + "</td>"
             + "</tr>";
         if (brOpen) {
             cfg.sources.forEach(function (s) {
                 const fa = mgmtRunInThuWeek(w1.from, function () { return mgmtReadSourceFact(s, it); });
                 const fb = mgmtRunInThuWeek(w2.from, function () { return mgmtReadSourceFact(s, it); });
+                const brIt = { unit: mgmtPfUnitForSource(s, it), name: it && it.name };
                 html += '<tr class="pf-break-row">'
                     + '<td class="pf-left pf-sticky-0"></td><td class="pf-left pf-sticky-1"></td>'
                     + '<td class="pf-left pf-sticky-2 wrap pf-break-name">' + escapeHtml(spuSourceShortLabel(s)) + "</td>"
-                    + '<td class="pf-edge-w1"></td><td class="pf-n">' + escapeHtml(mgmtFormatValue({ unit: mgmtPfUnitForSource(s, it) }, fa && fa.value, fa && fa.status)) + "</td><td></td>"
-                    + '<td class="pf-edge-w2"></td><td class="pf-n">' + escapeHtml(mgmtFormatValue({ unit: mgmtPfUnitForSource(s, it) }, fb && fb.value, fb && fb.status)) + "</td><td></td>"
+                    + '<td class="pf-edge-w1"></td><td class="pf-n">' + escapeHtml(mgmtPfFormatValue(brIt, fa && fa.value, fa && fa.status)) + "</td><td></td>"
+                    + '<td class="pf-edge-w2"></td><td class="pf-n">' + escapeHtml(mgmtPfFormatValue(brIt, fb && fb.value, fb && fb.status)) + "</td><td></td>"
                     + '<td class="pf-edge-cmp"></td><td></td><td></td></tr>';
             });
         }

@@ -44,7 +44,14 @@ $pfSlice = $app.Substring($pfIdx, [Math]::Min(2200, $app.Length - $pfIdx))
 Ok ($pfSlice -match 'class="pf-view') "pf dual-mode view button"
 Ok ($pfSlice -match "data-pf-raw") "edit raw stored in data-pf-raw"
 Ok ($pfSlice -match "mgmtPfBeginEdit") "edit starts via beginEdit"
-Ok ($pfSlice -match "mgmtFormatValue") "view state uses formatters"
+Ok ($pfSlice -match "mgmtPfFormatValue") "view state uses PF display formatters"
+Ok ($app -match "function mgmtPfFormatValue") "mgmtPfFormatValue present"
+Ok ($app -match "function mgmtPfCmpClass") "mgmtPfCmpClass present"
+Ok ($app -match "pf-cmp-up") "PF compare up style"
+Ok ($app -match "pf-cmp-down") "PF compare down style"
+Ok ($app -match "mgmt-table\.pf-table td\.pf-n") "PF num cells beat mgmt-table left align"
+Ok ($app -match "mgmt-table\.pf-table td\.pf-pct") "PF pct cells beat mgmt-table left align"
+Ok ($app -match 'class="mgmt-table pf-table"') "PF table dual class kept"
 Ok ($app -match "function mgmtParsePfCellInput") "PF parse helper present"
 Ok ($app -match "function mgmtPfCellValuesEqual") "PF equal helper present"
 
@@ -64,5 +71,10 @@ Ok (Test-Path $harness) "format harness file"
 & $node $harness
 if ($LASTEXITCODE -ne 0) { throw "FAIL: format display harness" }
 Write-Host "OK harness wt_spu_format_display_harness"
+$pfHarness = Join-Path $PSScriptRoot "wt_spu_pf_table_display_harness.js"
+Ok (Test-Path $pfHarness) "PF table display harness file"
+& $node $pfHarness
+if ($LASTEXITCODE -ne 0) { throw "FAIL: PF table display harness" }
+Write-Host "OK harness wt_spu_pf_table_display_harness"
 
 Write-Host "OK test_wt_spu_format_display_markers"

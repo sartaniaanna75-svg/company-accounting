@@ -30,8 +30,10 @@ Ok ($pfSlice -notmatch 'input class="pf-in" value="' ) "no permanent raw pf-in i
 
 $brIdx = $app.IndexOf('class="pf-break-row"')
 Ok ($brIdx -gt 0) "breakdown row"
-$brSlice = $app.Substring($brIdx, [Math]::Min(800, $app.Length - $brIdx))
+$brStart = [Math]::Max(0, $brIdx - 250)
+$brSlice = $app.Substring($brStart, [Math]::Min(1100, $app.Length - $brStart))
 Ok ($brSlice -match "mgmtPfUnitForSource") "breakdown uses source unit"
+Ok ($brSlice -match "mgmtPfFormatValue") "breakdown uses PF display formatter"
 Ok ($brSlice -notmatch "mgmtFormatValue\(it, fa") "breakdown not parent unit for fa"
 
 Ok ($app -match "function setMgmtPfPlan") "setMgmtPfPlan kept"
