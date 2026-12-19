@@ -9791,8 +9791,8 @@ function userAccessDeptCodes(user) {
 }
 
 /**
- * Коды подразделений для записи метрик: как server user_dept_codes —
- * alias territory → office|warehouse|drivers. Не расширяет права карточки.
+ * Коды подразделений для записи метрик: alias territory и код входа
+ * territoryMetrics → office|warehouse|drivers. Не расширяет права карточки.
  */
 function userMetricWriteDeptCodes(user) {
     const raw = typeof userAccessDeptCodes === "function" ? userAccessDeptCodes(user) : [];
@@ -9803,7 +9803,7 @@ function userMetricWriteDeptCodes(user) {
     raw.forEach(function (code) {
         const c = String(code || "").trim();
         if (!c) return;
-        if (c === "territory") {
+        if (c === "territory" || c === "territoryMetrics") {
             terr.forEach(function (t) {
                 if (out.indexOf(t) === -1) out.push(t);
             });
@@ -9865,6 +9865,7 @@ function userCanAccessDept(user, code) {
     if (code === "territoryMetrics") {
         if (user.role === "admin" || user.legacy_role === "admin") return true;
         const codes = userAccessDeptCodes(user);
+        if (codes.indexOf("territoryMetrics") !== -1) return true;
         return TERRITORY_DEPT_CODES.some(function (c) { return codes.indexOf(c) !== -1; });
     }
     if (code === "financeRec") {
@@ -12272,9 +12273,12 @@ function buildStaffPutPayload() {
     if (metricInput || metricSetup) {
         const metricSlice = staffMetricSlice(appData && appData.shopMetrics, metricInput, metricSetup);
         if (codes.indexOf("shop") !== -1 && metricSlice) out.shopMetrics = metricSlice;
+        const metricCodes = typeof userMetricWriteDeptCodes === "function"
+            ? userMetricWriteDeptCodes(u)
+            : codes;
         const territory = {};
         TERRITORY_DEPT_CODES.forEach(function (code) {
-            if (codes.indexOf(code) === -1 || !appData.deptMetrics || !appData.deptMetrics[code]) return;
+            if (metricCodes.indexOf(code) === -1 || !appData.deptMetrics || !appData.deptMetrics[code]) return;
             const branch = staffMetricSlice(appData.deptMetrics[code], metricInput, metricSetup);
             if (branch) territory[code] = branch;
         });
@@ -24651,7 +24655,10 @@ function canSaveShopMetricFactsFor(employeeId) {
     const home = employeeId ? employeeHomeDeptCode(employeeId) : "shop";
     const dept = home || "shop";
     if (dept === "shop") return userCanAccessDept(u, "shop");
-    return userCanAccessDept(u, dept);
+    const writeCodes = typeof userMetricWriteDeptCodes === "function"
+        ? userMetricWriteDeptCodes(u)
+        : [];
+    return writeCodes.indexOf(dept) !== -1;
 }
 
 function setShopEmployeeExtraMetric(employeeId, metricId, on) {
@@ -44484,7 +44491,7 @@ function applyAccessRoleTemplateInForm() {
         if (el) el.checked = permRank(tpl[p.key]) > 0;
     });
     if (role === "admin") {
-        DEPT_DEFAULTS.concat([{ code: "summary" }, { code: "spu" }, { code: "org" }, { code: "financeRec" }]).forEach(function (d) {
+        DEPT_DEFAULTS.concat([{ code: "summary" }, { code: "spu" }, { code: "org" }, { code: "financeRec" }, { code: "territoryMetrics" }]).forEach(function (d) {
             const el = document.getElementById("accessDept_" + d.code);
             if (el) el.checked = true;
         });
@@ -44529,6 +44536,9 @@ function openAccessUserEditor(userId) {
     deptHtml += '<label class="check"><input type="checkbox" id="accessDept_financeRec"'
         + (userCanAccessDept(user, "financeRec") ? " checked" : "")
         + "> Финконтроль</label>";
+    deptHtml += '<label class="check"><input type="checkbox" id="accessDept_territoryMetrics"'
+        + (userCanAccessDept(user, "territoryMetrics") || user.role === "admin" ? " checked" : "")
+        + "> Метрики территории</label>";
     let permHtml = "";
     ACCESS_PERM_KEYS.forEach(function (p) {
         if (p.key === "salary") return;
@@ -44597,6 +44607,18 @@ function saveAccessUser(userId) {
     }
     if (document.getElementById("accessDept_financeRec") && document.getElementById("accessDept_financeRec").checked) {
         departments.push("financeRec");
+    }
+    const derivedTerritoryMetrics = TERRITORY_DEPT_CODES.some(function (code) {
+        return departments.indexOf(code) !== -1;
+    });
+    const storedTerritoryMetrics = !!(existing && Array.isArray(existing.departments)
+        && existing.departments.indexOf("territoryMetrics") !== -1);
+    const territoryMetricsOn = !!(document.getElementById("accessDept_territoryMetrics")
+        && document.getElementById("accessDept_territoryMetrics").checked);
+    if (derivedTerritoryMetrics) {
+        if (storedTerritoryMetrics) departments.push("territoryMetrics");
+    } else if (territoryMetricsOn) {
+        departments.push("territoryMetrics");
     }
     const permissions = {};
     ACCESS_PERM_KEYS.forEach(function (p) {
@@ -69734,6 +69756,7 @@ function osUserInTerritory() {
     if (typeof isAppAdmin === "function" && isAppAdmin()) return true;
     const u = typeof currentAuthUser === "function" ? currentAuthUser() : null;
     const depts = (u && Array.isArray(u.departments)) ? u.departments : [];
+    if (depts.indexOf("territoryMetrics") !== -1) return true;
     return depts.indexOf("office") !== -1 || depts.indexOf("warehouse") !== -1 || depts.indexOf("drivers") !== -1;
 }
 

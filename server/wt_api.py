@@ -1715,7 +1715,7 @@ def _merge_admin_shop_payroll(current: Any, incoming: Any) -> tuple[dict | None,
 
 def _apply_metric_catalog(current: Any, incoming: Any, user: dict, emp_dept: dict[str, str]) -> Any:
     base = _clone(current) if isinstance(current, dict) else {}
-    codes = user_dept_codes(user)
+    codes = user_metric_catalog_dept_codes(user)
     items = base.get("items") if isinstance(base.get("items"), list) else []
     items = [row for row in items if isinstance(row, dict)]
     by_id = {str(row.get("id")): pos for pos, row in enumerate(items) if row.get("id") not in (None, "")}
@@ -1812,7 +1812,7 @@ def _catalog_forbidden(current: Any, incoming: Any, user: dict) -> bool:
         for row in cur_items
         if isinstance(row, dict) and row.get("id") not in (None, "")
     }
-    codes = user_dept_codes(user)
+    codes = user_metric_catalog_dept_codes(user)
     for item in incoming.get("items") or []:
         if not isinstance(item, dict) or item.get("id") in (None, ""):
             continue
@@ -2264,11 +2264,13 @@ def _merge_salary_for_user(current: Any, incoming: Any, user: dict) -> Any:
 
 
 def _can_write_dept_map(user: dict, key: str, dept: str) -> bool:
+    if key == "deptMetrics":
+        if dept not in user_territory_metric_dept_codes(user):
+            return False
+        return _can_edit_metric_input(user) or _can_edit_metric_setup(user)
     codes = user_dept_codes(user)
     if dept not in codes:
         return False
-    if key == "deptMetrics":
-        return _can_edit_metric_input(user) or _can_edit_metric_setup(user)
     if key == "deptRevisions":
         return user_has_perm(user, "revision", "edit")
     if key == "deptSalesPlans":
@@ -3729,7 +3731,10 @@ class OrderStrikesPutError(Exception):
 def user_in_order_strikes_territory(user: dict | None) -> bool:
     if is_app_admin(user):
         return True
-    return bool(user_dept_codes(user) & OS_TERRITORY_CODES) if user else False
+    if not user:
+        return False
+    codes = user_dept_codes(user)
+    return bool(codes & OS_TERRITORY_CODES) or "territoryMetrics" in codes
 
 
 def user_can_view_order_strikes(user: dict | None) -> bool:
@@ -5253,7 +5258,7 @@ def ops_path_allowed(user: dict | None, path: str, payload: dict | None = None) 
             return False
         return _ops_metric_access_emp_allowed(payload, "shop", branch, parts[2:])
     if top == "deptMetrics":
-        if len(parts) < 3 or parts[1] not in codes:
+        if len(parts) < 3 or parts[1] not in user_territory_metric_dept_codes(user):
             return False
         branch = parts[2]
         if not _ops_metric_branch_allowed(user, branch):
@@ -7961,6 +7966,25 @@ def user_dept_codes(user: dict | None) -> set[str]:
     return codes
 
 
+def user_territory_metric_dept_codes(user: dict | None) -> set[str]:
+    """Метрики и справочник территории: членство office|warehouse|drivers или код входа territoryMetrics.
+
+    Не расширяет общий user_dept_codes — табели, карточки и ревизии остаются по членству.
+    """
+    codes = user_dept_codes(user)
+    out = set(codes & TERRITORY_CODES)
+    if "territoryMetrics" in codes:
+        out.update(TERRITORY_CODES)
+    return out
+
+
+def user_metric_catalog_dept_codes(user: dict | None) -> set[str]:
+    """Подразделения, чьи метрики пользователь может трогать в справочнике."""
+    codes = set(user_dept_codes(user))
+    codes.update(user_territory_metric_dept_codes(user))
+    return codes
+
+
 def drop_closed_fields(value: Any, allow_salary: bool, allow_finance: bool) -> Any:
     if isinstance(value, dict):
         out = {}
@@ -8009,6 +8033,65 @@ def _payroll_workspace_view(workspace: dict, user: dict) -> dict:
         ]
     ts = workspace.get("timesheet")
     out["timesheet"] = drop_closed_fields(ts, True, allow_finance) if ts is not None else {}
+    return out
+
+
+def _timesheet_status_only_view(timesheet: Any) -> dict:
+    """Статусы дней для блокировки метрик. Без часов, опозданий и прочих полей табеля."""
+    if not isinstance(timesheet, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for month, month_val in timesheet.items():
+        if not isinstance(month_val, dict):
+            continue
+        month_out: dict[str, Any] = {}
+        for emp_id, days in month_val.items():
+            if emp_id in (None, "") or not isinstance(days, dict):
+                continue
+            days_out: dict[str, Any] = {}
+            for day, rec in days.items():
+                if day in (None, ""):
+                    continue
+                status = ""
+                if isinstance(rec, dict):
+                    status = str(rec.get("status") or "").strip()
+                elif isinstance(rec, str):
+                    status = rec.strip()
+                if not status:
+                    continue
+                days_out[str(day)] = {"status": status}
+            if days_out:
+                month_out[str(emp_id)] = days_out
+        if month_out:
+            out[str(month)] = month_out
+    return out
+
+
+def _territory_metrics_workspace_view(workspace: dict) -> dict:
+    """Карточки сотрудников территории и статусы дней для метрик. Без табеля как раздела, ставок и секретов."""
+    out: dict[str, Any] = {}
+    for key in ("id", "code", "name", "type", "defaultHours"):
+        if key in workspace:
+            out[key] = workspace.get(key)
+    emps = workspace.get("employees")
+    if isinstance(emps, list):
+        out["employees"] = [
+            drop_closed_fields(emp, False, False)
+            for emp in emps
+            if isinstance(emp, dict)
+        ]
+    else:
+        out["employees"] = []
+    ids = workspace.get("employeeIds")
+    if isinstance(ids, list) and ids:
+        out["employeeIds"] = [x for x in ids]
+    else:
+        out["employeeIds"] = [
+            str(emp.get("id"))
+            for emp in out["employees"]
+            if emp.get("id") not in (None, "")
+        ]
+    out["timesheet"] = _timesheet_status_only_view(workspace.get("timesheet"))
     return out
 
 
@@ -8138,11 +8221,25 @@ def filter_state_payload(payload: dict, user: dict) -> dict:
     workspaces = payload.get("workspaces")
     if isinstance(workspaces, list):
         filtered = []
+        present: set[str] = set()
         for item in workspaces:
             if isinstance(item, dict):
                 kept = filter_workspace(item, codes, user, payroll_access=allow_salary)
                 if kept:
                     filtered.append(kept)
+                    kept_code = str(kept.get("code") or "")
+                    if kept_code:
+                        present.add(kept_code)
+        # Код territoryMetrics без членства: сотрудники и только статусы дней для метрик.
+        if "territoryMetrics" in codes:
+            for item in workspaces:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get("code") or "")
+                if code not in TERRITORY_CODES or code in present:
+                    continue
+                filtered.append(_territory_metrics_workspace_view(item))
+                present.add(code)
         out["workspaces"] = filtered
 
     # Единый порядок вкладок раздела (admin пишет OPS; сотрудники только читают).
@@ -8178,11 +8275,12 @@ def filter_state_payload(payload: dict, user: dict) -> dict:
             out["shopSalesPlan"] = drop_closed_fields(payload.get("shopSalesPlan"), True, allow_finance)
 
     territory = codes & TERRITORY_CODES
+    territory_metrics = user_territory_metric_dept_codes(user)
+    if territory_metrics and can_metrics:
+        branch = pick_dept_branch(payload.get("deptMetrics"), territory_metrics, allow_salary, allow_finance)
+        if branch:
+            out["deptMetrics"] = branch
     if territory:
-        if can_metrics:
-            branch = pick_dept_branch(payload.get("deptMetrics"), territory, allow_salary, allow_finance)
-            if branch:
-                out["deptMetrics"] = branch
         if user_has_perm(user, "revision", "view"):
             branch = pick_dept_branch(payload.get("deptRevisions"), territory, allow_salary, allow_finance)
             if branch:
@@ -8274,7 +8372,7 @@ def user_login_codes(user: dict) -> list[str]:
         or user_has_perm(user, "financeRecSetup", "view")
     ):
         codes.append("financeRec")
-    if admin or bool(depts & TERRITORY_CODES):
+    if admin or bool(depts & TERRITORY_CODES) or "territoryMetrics" in depts:
         codes.append("territoryMetrics")
     if admin:
         codes.append("admin")

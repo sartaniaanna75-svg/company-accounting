@@ -16720,5 +16720,365 @@ class WtOrderStrikesPhaseBTests(unittest.TestCase):
         self.assertNotIn("osMemStockByDate", src[src.find("function exportBackup("):src.find("function importBackup(")])
 
 
+class WtTerritoryMetricsAccessTests(unittest.TestCase):
+    """Галочка «Метрики территории»: вход и метрики без раздела табеля и без магазина."""
+
+    def setUp(self):
+        self._env_backup = dict(os.environ)
+        os.environ["DATABASE_URL"] = "postgresql://worktime:" + SECRET + "@127.0.0.1:5432/worktime"
+        os.environ["WT_PIN_PEPPER"] = "unit-pepper"
+        os.environ["WT_SCRYPT_N"] = "16"
+        os.environ.pop("WT_API_TOKEN", None)
+        os.environ.pop("WT_COOKIE_SECURE", None)
+        wt_api.LOGIN_FAILS.clear()
+        payload = json.loads(json.dumps(SAMPLE_APP))
+        payload["workspaces"].append(
+            {
+                "id": "ws3",
+                "code": "office",
+                "name": "Офис",
+                "employees": [{"id": "e_off", "name": "Офисный", "rate": 1900}],
+                "timesheet": {"2026-10": {"e_off": {"1": "Я"}}},
+            }
+        )
+        payload["workspaces"].append(
+            {
+                "id": "ws4",
+                "code": "drivers",
+                "name": "Логистика",
+                "employees": [{"id": "e_drv", "name": "Водитель", "rate": 1700}],
+                "timesheet": {"2026-10": {"e_drv": {"1": "Я"}}},
+            }
+        )
+        payload["workspaces"][1]["timesheet"] = {
+            "2026-10": {
+                "e_wh": {
+                    "1": {"status": "Я", "hours": 8, "lateMinutes": 0, "early730": False},
+                    "2": {"status": "В", "hours": "", "lateMinutes": 0},
+                    "3": {"status": "Л", "hours": "", "lateMinutes": 0},
+                    "4": {"status": "О", "hours": 8, "lateMinutes": 12},
+                    "5": {"status": "Б", "hours": "", "lateMinutes": 0},
+                    "6": {"status": "ОТ", "hours": "", "lateMinutes": 0},
+                    "7": {"status": "П", "hours": "", "lateMinutes": 0},
+                    "8": {"status": "", "hours": 8, "lateMinutes": 0},
+                }
+            }
+        }
+        payload["deptMetrics"]["office"] = {"facts": {"office": 1}}
+        payload["deptMetrics"]["drivers"] = {"facts": {"drivers": 1}}
+        payload["deptRevisions"] = {"warehouse": {"ok": 1}, "office": {"ok": 1}}
+        payload["orderStrikes"] = {"items": [_os_strike("os_tm1")]}
+        payload["customerReturns"] = {"items": [{"id": "cr_tm1", "status": "open"}]}
+        payload["users"].extend(
+            [
+                {
+                    "user_id": "usr_tm_none",
+                    "display_name": "Только ввод метрик",
+                    "pin": "6101",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": [],
+                    "permissions": {"metricsInput": "edit"},
+                },
+                {
+                    "user_id": "usr_tm_hub",
+                    "display_name": "Хаб метрик",
+                    "pin": "6102",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["territoryMetrics"],
+                    "permissions": {
+                        "metricsInput": "edit",
+                        "timesheet": "edit",
+                        "orderStrikes": "view",
+                    },
+                },
+                {
+                    "user_id": "usr_tm_hub_ret",
+                    "display_name": "Хаб возвраты",
+                    "pin": "6104",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["territoryMetrics"],
+                    "permissions": {"customerReturns": "view"},
+                },
+                {
+                    "user_id": "usr_tm_hub_setup",
+                    "display_name": "Хаб справочник",
+                    "pin": "6103",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["territoryMetrics"],
+                    "permissions": {"metricsSetup": "edit", "metricsInput": "edit"},
+                },
+            ]
+        )
+        payload["shopMetricCatalog"] = {
+            "items": [
+                {
+                    "id": "m_wh",
+                    "name": "Складская",
+                    "department_id": "warehouse",
+                    "territory_category": "warehouse",
+                },
+                {
+                    "id": "m_shop",
+                    "name": "Магазинная",
+                    "department_id": "shop",
+                },
+            ]
+        }
+        self.store = {
+            "payload": payload,
+            "version": 4,
+            "updated_at": datetime.now(timezone.utc),
+            "updated_by": "",
+            "fail": False,
+            "sessions": {},
+        }
+        self._patch = patch.object(wt_api, "connect", side_effect=lambda: FakeConn(self.store))
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+        wt_api.LOGIN_FAILS.clear()
+
+    def login(self, user_id, pin):
+        status, data, _, cookies = call("POST", "/api/login", {"user_id": user_id, "pin": pin})
+        self.assertTrue(status.startswith("200"), status)
+        return cookie_from(cookies), data
+
+    def test_metrics_input_without_departments_has_no_hub_login(self):
+        user = next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_tm_none")
+        login_codes = wt_api.user_login_codes(user)
+        self.assertNotIn("territoryMetrics", login_codes)
+        self.assertEqual(wt_api.user_territory_metric_dept_codes(user), set())
+
+    def test_hub_code_opens_login_and_territory_metrics_only(self):
+        user = next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_tm_hub")
+        login_codes = wt_api.user_login_codes(user)
+        self.assertIn("territoryMetrics", login_codes)
+        self.assertNotIn("office", login_codes)
+        self.assertNotIn("warehouse", login_codes)
+        self.assertNotIn("drivers", login_codes)
+        self.assertNotIn("shop", login_codes)
+        self.assertEqual(wt_api.user_dept_codes(user), {"territoryMetrics"})
+        cookie, _ = self.login("usr_tm_hub", "6102")
+        status, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(status.startswith("200"), status)
+        payload = data.get("payload") or {}
+        dept_metrics = payload.get("deptMetrics") or {}
+        self.assertIn("warehouse", dept_metrics)
+        self.assertIn("office", dept_metrics)
+        self.assertIn("drivers", dept_metrics)
+        self.assertNotIn("shopMetrics", payload)
+        self.assertNotIn("deptRevisions", payload)
+        workspaces = {str(w.get("code")): w for w in (payload.get("workspaces") or []) if isinstance(w, dict)}
+        self.assertNotIn("shop", workspaces)
+        for code in ("office", "warehouse", "drivers"):
+            self.assertIn(code, workspaces)
+            emps = workspaces[code].get("employees") or []
+            self.assertTrue(emps)
+            self.assertNotIn("rate", emps[0])
+        wh_days = (((workspaces["warehouse"].get("timesheet") or {}).get("2026-10") or {}).get("e_wh") or {})
+        self.assertEqual(wh_days.get("1"), {"status": "Я"})
+        self.assertEqual(wh_days.get("2"), {"status": "В"})
+        self.assertEqual(wh_days.get("3"), {"status": "Л"})
+        self.assertEqual(wh_days.get("4"), {"status": "О"})
+        self.assertEqual(wh_days.get("5"), {"status": "Б"})
+        self.assertEqual(wh_days.get("6"), {"status": "ОТ"})
+        self.assertEqual(wh_days.get("7"), {"status": "П"})
+        self.assertNotIn("8", wh_days)
+        dumped_ts = json.dumps(workspaces["warehouse"].get("timesheet") or {}, ensure_ascii=False)
+        self.assertNotIn("hours", dumped_ts)
+        self.assertNotIn("lateMinutes", dumped_ts)
+        self.assertNotIn("early730", dumped_ts)
+        self.assertNotIn("ЛО", dumped_ts)
+        office_day = ((((workspaces["office"].get("timesheet") or {}).get("2026-10") or {}).get("e_off") or {}).get("1"))
+        drivers_day = ((((workspaces["drivers"].get("timesheet") or {}).get("2026-10") or {}).get("e_drv") or {}).get("1"))
+        self.assertEqual(office_day, {"status": "Я"})
+        self.assertEqual(drivers_day, {"status": "Я"})
+        strikes = ((payload.get("orderStrikes") or {}).get("items") or [])
+        self.assertEqual(strikes[0]["strike_id"], "os_tm1")
+        self.assertNotIn("customerReturns", payload)
+
+    def test_hub_can_write_territory_metric_not_shop_or_timesheet(self):
+        cookie, _ = self.login("usr_tm_hub", "6102")
+        st, data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.warehouse.facts.hub_ok",
+                    "expected_v": 0,
+                    "value": 3,
+                }
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("200"), data)
+        self.assertEqual(self.store["payload"]["deptMetrics"]["warehouse"]["facts"]["hub_ok"], 3)
+        st_shop, shop_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "shopMetrics.facts.ok",
+                    "expected_v": 0,
+                    "value": 9,
+                }
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st_shop.startswith("403"), st_shop)
+        self.assertEqual(shop_data.get("error"), "forbidden")
+        self.assertEqual(self.store["payload"]["shopMetrics"]["facts"]["ok"], 1)
+        st_ts, ts_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "workspaces.warehouse.timesheet.2026-10.e_wh.2",
+                    "expected_v": 0,
+                    "value": "Я",
+                }
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st_ts.startswith("403"), st_ts)
+        self.assertEqual(ts_data.get("error"), "forbidden")
+        cookie_put, _ = self.login("usr_tm_hub", "6102")
+        version = int(self.store["version"])
+        st_put, put_data, *_ = call(
+            "PUT",
+            "/api/state",
+            {
+                "version": version,
+                "payload": {"shopMetrics": {"facts": {"ok": 42}}},
+            },
+            cookie=cookie_put,
+        )
+        self.assertTrue(st_put.startswith("403"), st_put)
+        self.assertEqual(self.store["payload"]["shopMetrics"]["facts"]["ok"], 1)
+
+    def test_hub_setup_cannot_touch_shop_catalog_item(self):
+        user = next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_tm_hub_setup")
+        codes = wt_api.user_metric_catalog_dept_codes(user)
+        shop_item = {"id": "m_shop", "department_id": "shop"}
+        wh_item = {"id": "m_wh", "department_id": "warehouse"}
+        self.assertFalse(wt_api._user_can_touch_metric_item(shop_item, codes))
+        self.assertTrue(wt_api._user_can_touch_metric_item(wh_item, codes))
+
+    def test_warehouse_user_keeps_hub_login_without_new_code(self):
+        user = next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_wh")
+        self.assertEqual(user.get("departments"), ["warehouse"])
+        login_codes = wt_api.user_login_codes(user)
+        self.assertIn("territoryMetrics", login_codes)
+        self.assertIn("warehouse", login_codes)
+        cookie, _ = self.login("usr_wh", "2222")
+        status, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(status.startswith("200"), status)
+        payload = data.get("payload") or {}
+        dept_metrics = payload.get("deptMetrics") or {}
+        self.assertIn("warehouse", dept_metrics)
+        self.assertNotIn("office", dept_metrics)
+        workspaces = {str(w.get("code")): w for w in (payload.get("workspaces") or []) if isinstance(w, dict)}
+        self.assertIn("warehouse", workspaces)
+        self.assertNotIn("office", workspaces)
+        self.assertNotIn("shop", workspaces)
+        rec = ((((workspaces["warehouse"].get("timesheet") or {}).get("2026-10") or {}).get("e_wh") or {}).get("1") or {})
+        self.assertEqual(rec.get("status"), "Я")
+        self.assertEqual(rec.get("hours"), 8)
+        self.assertIn("lateMinutes", rec)
+
+    def test_hub_returns_only_with_existing_perm(self):
+        cookie, _ = self.login("usr_tm_hub_ret", "6104")
+        status, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(status.startswith("200"), status)
+        payload = data.get("payload") or {}
+        items = ((payload.get("customerReturns") or {}).get("items") or [])
+        self.assertEqual(items[0]["id"], "cr_tm1")
+        workspaces = {str(w.get("code")): w for w in (payload.get("workspaces") or []) if isinstance(w, dict)}
+        rec = ((((workspaces["warehouse"].get("timesheet") or {}).get("2026-10") or {}).get("e_wh") or {}).get("2") or {})
+        self.assertEqual(rec, {"status": "В"})
+
+    def test_hub_softsync_get_sees_status_change_without_hours(self):
+        cookie, _ = self.login("usr_tm_hub", "6102")
+        st0, ver0, *_ = call("GET", "/api/state/version", cookie=cookie)
+        self.assertTrue(st0.startswith("200"), st0)
+        v0 = int(ver0["version"])
+        st_get, data0, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(st_get.startswith("200"), st_get)
+        ws0 = {str(w.get("code")): w for w in ((data0.get("payload") or {}).get("workspaces") or []) if isinstance(w, dict)}
+        rec0 = ((((ws0["warehouse"].get("timesheet") or {}).get("2026-10") or {}).get("e_wh") or {}).get("1") or {})
+        self.assertEqual(rec0, {"status": "Я"})
+        cookie_admin, _ = self.login("user_admin", "5555")
+        st_op, op_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "workspaces.warehouse.timesheet.2026-10.e_wh.1",
+                    "expected_v": 0,
+                    "value": {"status": "В", "hours": "", "lateMinutes": 0, "early730": False},
+                }
+            },
+            cookie=cookie_admin,
+        )
+        self.assertTrue(st_op.startswith("200"), op_data)
+        cookie2, _ = self.login("usr_tm_hub", "6102")
+        st1, ver1, *_ = call("GET", "/api/state/version", cookie=cookie2)
+        self.assertTrue(st1.startswith("200"), st1)
+        self.assertGreater(int(ver1["version"]), v0)
+        st_get2, data1, *_ = call("GET", "/api/state", cookie=cookie2)
+        self.assertTrue(st_get2.startswith("200"), st_get2)
+        ws1 = {str(w.get("code")): w for w in ((data1.get("payload") or {}).get("workspaces") or []) if isinstance(w, dict)}
+        rec1 = ((((ws1["warehouse"].get("timesheet") or {}).get("2026-10") or {}).get("e_wh") or {}).get("1") or {})
+        self.assertEqual(rec1, {"status": "В"})
+        dumped = json.dumps(ws1["warehouse"].get("timesheet") or {}, ensure_ascii=False)
+        self.assertNotIn("hours", dumped)
+        self.assertNotIn("lateMinutes", dumped)
+
+    def test_shop_user_does_not_get_territory_metrics(self):
+        user = next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_001")
+        login_codes = wt_api.user_login_codes(user)
+        self.assertNotIn("territoryMetrics", login_codes)
+        cookie, _ = self.login("usr_001", "1111")
+        status, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(status.startswith("200"), status)
+        payload = data.get("payload") or {}
+        self.assertIn("shopMetrics", payload)
+        self.assertNotIn("deptMetrics", payload)
+        self.assertNotIn("orderStrikes", payload)
+
+    def test_client_markers_checkbox_and_no_dept_grant(self):
+        root = Path(__file__).resolve().parent.parent
+        src = (root / "app.html").read_text(encoding="utf-8")
+        self.assertIn('id="accessDept_territoryMetrics"', src)
+        self.assertIn("Метрики территории", src)
+        self.assertIn('c === "territory" || c === "territoryMetrics"', src)
+        self.assertIn('codes.indexOf("territoryMetrics") !== -1', src)
+        save_at = src.find("function saveAccessUser(")
+        save_fn = src[save_at:src.find("function renderSummaryUsers(", save_at)]
+        self.assertIn("derivedTerritoryMetrics", save_fn)
+        self.assertIn('departments.push("territoryMetrics")', save_fn)
+        self.assertNotIn('departments.push("office")', save_fn)
+        self.assertNotIn('departments.push("warehouse")', save_fn)
+        self.assertNotIn('departments.push("drivers")', save_fn)
+        hub_at = src.find("function allowedSections()")
+        hub_fn = src[hub_at:src.find("if (isOrgMode())", hub_at)]
+        self.assertIn('const list = ["territoryMetrics"]', hub_fn)
+        self.assertNotIn('"timesheet"', hub_fn)
+        self.assertIn('if (status === "Л") return "ЛО"', src)
+        self.assertIn('return status === "Я" || status === "О"', src)
+        self.assertIn("function deptTimesheetLockLabel(", src)
+
+
 if __name__ == "__main__":
     unittest.main()
