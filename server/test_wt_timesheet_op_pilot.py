@@ -302,5 +302,208 @@ class WtTimesheetOpPilotUiWiringTests(unittest.TestCase):
         self.assertNotIn("saveApp()", ops_on)
 
 
+class WtDriverTripCityTests(unittest.TestCase):
+    """Город поездки водителя хранится в той же ячейке табеля. FakeConn, без live БД."""
+
+    def setUp(self):
+        self._env_backup = dict(os.environ)
+        os.environ["DATABASE_URL"] = "postgresql://worktime:" + SECRET + "@127.0.0.1:5432/worktime"
+        os.environ["WT_PIN_PEPPER"] = "unit-pepper"
+        os.environ["WT_SCRYPT_N"] = "16"
+        os.environ["WT_OPS_ENABLED"] = "1"
+        os.environ.pop("WT_API_TOKEN", None)
+        os.environ.pop("WT_COOKIE_SECURE", None)
+        wt_api.LOGIN_FAILS.clear()
+        payload = json.loads(json.dumps(SAMPLE_APP))
+        payload["workspaces"].append(
+            {
+                "id": "ws_drv",
+                "code": "drivers",
+                "name": "Логистика",
+                "employees": [
+                    {"id": "e_drv1", "name": "Водитель 1", "work_tab_id": "drivers"},
+                    {"id": "e_drv2", "name": "Водитель 2", "work_tab_id": "drivers"},
+                ],
+                "employeeIds": ["e_drv1", "e_drv2"],
+                "timesheet": {
+                    "2026-10": {
+                        "e_drv1": {
+                            "1": {"status": "Я", "hours": 8, "lateMinutes": 0},
+                            "2": {"status": "Я", "hours": 8, "lateMinutes": 0},
+                        },
+                        "e_drv2": {"1": {"status": "О", "hours": 8, "lateMinutes": 10}},
+                    },
+                    "2026-11": {
+                        "e_drv1": {"1": {"status": "Я", "hours": 8, "lateMinutes": 0}},
+                    },
+                },
+            }
+        )
+        payload["users"].append(
+            {
+                "user_id": "usr_drv",
+                "display_name": "Логистика",
+                "pin": "4444",
+                "role": "user",
+                "legacy_role": "staff",
+                "is_active": True,
+                "departments": ["drivers"],
+                "permissions": {"timesheet": "edit"},
+            }
+        )
+        payload["users"].append(
+            {
+                "user_id": "usr_drv_view",
+                "display_name": "Просмотр логистики",
+                "pin": "4445",
+                "role": "user",
+                "legacy_role": "staff",
+                "is_active": True,
+                "departments": ["drivers"],
+                "permissions": {"timesheet": "view"},
+            }
+        )
+        self.store = {
+            "payload": payload,
+            "version": 3,
+            "updated_at": datetime.now(timezone.utc),
+            "updated_by": "",
+            "fail": False,
+            "sessions": {},
+            "lock": threading.Lock(),
+        }
+        self._patch = patch.object(wt_api, "connect", side_effect=lambda: FakeConn(self.store))
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+        wt_api.LOGIN_FAILS.clear()
+
+    def login(self, user_id="usr_drv", pin="4444"):
+        status, data, _, cookies = call("POST", "/api/login", {"user_id": user_id, "pin": pin})
+        self.assertTrue(status.startswith("200"), status)
+        return cookie_from(cookies), data
+
+    def op(self, cookie, path, value, expected_v=0):
+        return call(
+            "POST",
+            "/api/state/op",
+            {"op": {"path": path, "expected_v": expected_v, "value": value}},
+            cookie=cookie,
+        )
+
+    def _cell(self, emp, day, month="2026-10"):
+        ws = next(w for w in self.store["payload"]["workspaces"] if w["code"] == "drivers")
+        return ws["timesheet"][month][emp][day]
+
+    def test_ops_keeps_trip_city_and_isolates_cells(self):
+        cookie, _ = self.login()
+        path = "workspaces.drivers.timesheet.2026-10.e_drv1.1"
+        value = {"status": "Я", "hours": 8, "lateMinutes": 0, "tripCity": "jacobs"}
+        st, data, *_ = self.op(cookie, path, value)
+        self.assertTrue(st.startswith("200"), (st, data))
+        self.assertEqual(self._cell("e_drv1", "1").get("tripCity"), "jacobs")
+        self.assertEqual(self._cell("e_drv1", "1").get("status"), "Я")
+        self.assertEqual(self._cell("e_drv1", "1").get("hours"), 8)
+        self.assertNotIn("tripCity", self._cell("e_drv1", "2"))
+        self.assertNotIn("tripCity", self._cell("e_drv2", "1"))
+        st_get, got, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(st_get.startswith("200"), st_get)
+        ws = next(w for w in (got.get("payload") or {}).get("workspaces") or [] if w.get("code") == "drivers")
+        rec = ws["timesheet"]["2026-10"]["e_drv1"]["1"]
+        self.assertEqual(rec.get("tripCity"), "jacobs")
+        self.assertEqual(rec.get("status"), "Я")
+        self.assertEqual(rec.get("hours"), 8)
+
+    def test_ops_change_and_clear_trip_city(self):
+        cookie, _ = self.login()
+        path = "workspaces.drivers.timesheet.2026-10.e_drv1.1"
+        st1, *_ = self.op(
+            cookie,
+            path,
+            {"status": "Я", "hours": 8, "lateMinutes": 0, "tripCity": "jacobs"},
+        )
+        self.assertTrue(st1.startswith("200"), st1)
+        v1 = wt_api.record_version(self.store["payload"], path)
+        st2, *_ = self.op(
+            cookie,
+            path,
+            {"status": "Я", "hours": 8, "lateMinutes": 0, "tripCity": "apsheronsk"},
+            expected_v=v1,
+        )
+        self.assertTrue(st2.startswith("200"), st2)
+        self.assertEqual(self._cell("e_drv1", "1").get("tripCity"), "apsheronsk")
+        v2 = wt_api.record_version(self.store["payload"], path)
+        st3, *_ = self.op(
+            cookie,
+            path,
+            {"status": "Я", "hours": 8, "lateMinutes": 0},
+            expected_v=v2,
+        )
+        self.assertTrue(st3.startswith("200"), st3)
+        self.assertNotIn("tripCity", self._cell("e_drv1", "1"))
+        self.assertEqual(self._cell("e_drv1", "1").get("status"), "Я")
+
+    def test_other_month_untouched(self):
+        cookie, _ = self.login()
+        before = json.loads(json.dumps(self._cell("e_drv1", "1", "2026-11")))
+        st, *_ = self.op(
+            cookie,
+            "workspaces.drivers.timesheet.2026-10.e_drv1.1",
+            {"status": "Я", "hours": 8, "lateMinutes": 0, "tripCity": "jacobs"},
+        )
+        self.assertTrue(st.startswith("200"), st)
+        self.assertEqual(self._cell("e_drv1", "1", "2026-11"), before)
+
+    def test_view_only_cannot_write_trip_city(self):
+        cookie, _ = self.login("usr_drv_view", "4445")
+        st, data, *_ = self.op(
+            cookie,
+            "workspaces.drivers.timesheet.2026-10.e_drv1.1",
+            {"status": "Я", "hours": 8, "lateMinutes": 0, "tripCity": "jacobs"},
+        )
+        self.assertTrue(st.startswith("403"), (st, data))
+        self.assertNotIn("tripCity", self._cell("e_drv1", "1"))
+
+    def test_warehouse_user_cannot_write_drivers_timesheet(self):
+        cookie, _ = self.login("usr_wh", "2222")
+        st, data, *_ = self.op(
+            cookie,
+            "workspaces.drivers.timesheet.2026-10.e_drv1.1",
+            {"status": "Я", "hours": 8, "lateMinutes": 0, "tripCity": "jacobs"},
+        )
+        self.assertTrue(st.startswith("403"), (st, data))
+        self.assertNotIn("tripCity", self._cell("e_drv1", "1"))
+
+
+class WtDriverTripCityUiMarkerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = APP_HTML.read_text(encoding="utf-8")
+
+    def test_city_select_colors_and_summary_markers(self):
+        self.assertIn('id="driverTripSummaryCard"', self.src)
+        self.assertIn("#FFEB00", self.src)
+        self.assertIn("#F44336", self.src)
+        self.assertIn("function setDriverTripCity(", self.src)
+        self.assertIn("function renderDriverTripSummary(", self.src)
+        self.assertIn('value="jacobs"', self.src)
+        self.assertIn(">Якобс</option>", self.src)
+        self.assertIn(">Апшеронск</option>", self.src)
+        start = self.src.find("function setDriverTripCity(")
+        block = self.src[start : self.src.find("\nfunction ", start + 10)]
+        self.assertIn("finishTimesheetCellSave(", block)
+        self.assertNotIn("saveApp();", block)
+        render = self.src.find("function renderTimesheet(")
+        render_block = self.src[render : self.src.find("\nfunction renderSummaryOverview(", render)]
+        self.assertIn("isDriverTripEmployee(employee)", render_block)
+        self.assertIn("driverTripCitySelect(", render_block)
+        self.assertIn("renderDriverTripSummary()", render_block)
+        self.assertNotIn("driver-trip-badge", self.src)
+
+
 if __name__ == "__main__":
     unittest.main()
+

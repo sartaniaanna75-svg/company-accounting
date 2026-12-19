@@ -2432,6 +2432,46 @@
             border-color: rgba(15, 23, 42, .18);
         }
 
+        .day-box select.driver-trip-city {
+            font-size: 10px;
+            font-weight: 700;
+            padding: 3px 2px;
+        }
+        .cell-ya select.driver-trip-city.trip-jacobs,
+        .cell-o select.driver-trip-city.trip-jacobs {
+            background: #FFEB00;
+            color: #000;
+        }
+        .cell-ya select.driver-trip-city.trip-apsheronsk,
+        .cell-o select.driver-trip-city.trip-apsheronsk {
+            background: #F44336;
+            color: #fff;
+        }
+        .driver-trip-summary {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+        .driver-trip-summary th,
+        .driver-trip-summary td {
+            border: 1px solid #d7e7db;
+            padding: 6px 8px;
+            text-align: left;
+        }
+        .driver-trip-summary td.num,
+        .driver-trip-summary th.num {
+            text-align: right;
+            width: 120px;
+        }
+        .driver-trip-summary th.trip-jacobs {
+            background: #FFEB00;
+            color: #000;
+        }
+        .driver-trip-summary th.trip-apsheronsk {
+            background: #F44336;
+            color: #fff;
+        }
+
         .summary-cell {
             min-width: 95px;
             white-space: nowrap;
@@ -5269,6 +5309,19 @@
                             <tbody id="timesheetBody"></tbody>
                         </table>
                     </div>
+                </div>
+                <div class="card" id="driverTripSummaryCard" data-for="dept" style="display:none">
+                    <div class="card-title">Поездки водителей за месяц</div>
+                    <table class="driver-trip-summary">
+                        <thead>
+                            <tr>
+                                <th>Водитель</th>
+                                <th class="num trip-jacobs">Якобс</th>
+                                <th class="num trip-apsheronsk">Апшеронск</th>
+                            </tr>
+                        </thead>
+                        <tbody id="driverTripSummaryBody"></tbody>
+                    </table>
                 </div>
             </section>
 
@@ -30267,6 +30320,7 @@ function setStatus(employeeId, day, status) {
     if (status === "Б" || status === "ОТ" || status === "В" || status === "П" || status === "Л" || status === "") {
         record.hours = "";
         record.lateMinutes = 0;
+        if (record.tripCity) delete record.tripCity;
     }
 
     stampAuthOnRecord(record);
@@ -30305,6 +30359,90 @@ function setEarlyArrival(employeeId, day, checked) {
     record.early730 = !!checked;
     stampAuthOnRecord(record);
     finishTimesheetCellSave(employeeId, day);
+}
+
+function driverTripCityCode(value) {
+    const code = String(value || "").trim();
+    return (code === "jacobs" || code === "apsheronsk") ? code : "";
+}
+
+function isDriverTripEmployee(employee) {
+    const w = workspace();
+    if (!w || w.code !== "drivers" || !employee) return false;
+    return employeeBelongsToWorkGroup(employee, "drivers", "drivers", selectedMonth);
+}
+
+function driverTripCitySelect(employeeId, day, record, disabled) {
+    const current = driverTripCityCode(record && record.tripCity);
+    const cityClass = current ? (" trip-" + current) : "";
+    return '<select class="driver-trip-city' + cityClass + '" title="Город поездки"'
+        + ' onchange="setDriverTripCity(\'' + employeeId + '\',' + day + ',this.value)"'
+        + (disabled ? " disabled" : "") + ">"
+        + '<option value=""' + (!current ? " selected" : "") + ">—</option>"
+        + '<option value="jacobs"' + (current === "jacobs" ? " selected" : "") + ">Якобс</option>"
+        + '<option value="apsheronsk"' + (current === "apsheronsk" ? " selected" : "") + ">Апшеронск</option>"
+        + "</select>";
+}
+
+function setDriverTripCity(employeeId, day, value) {
+    const emp = getEmployee(employeeId);
+    if (!isWorking(emp) || isOutsourcingEmployee(emp)) return;
+    if (!isDriverTripEmployee(emp)) return;
+    const record = getDayRecord(employeeId, day);
+    if (record.status !== "Я" && record.status !== "О") return;
+    const city = driverTripCityCode(value);
+    if (city) record.tripCity = city;
+    else if (record.tripCity) delete record.tripCity;
+    stampAuthOnRecord(record);
+    finishTimesheetCellSave(employeeId, day);
+}
+
+function driverTripMonthCounts(employeeId) {
+    const w = workspace();
+    const counts = { jacobs: 0, apsheronsk: 0 };
+    const days = daysInMonth();
+    for (let day = 1; day <= days; day++) {
+        const rec = peekDayRecordIn(w, employeeId, day);
+        if (rec.status !== "Я" && rec.status !== "О") continue;
+        const city = driverTripCityCode(rec.tripCity);
+        if (city) counts[city] += 1;
+    }
+    return counts;
+}
+
+function hideDriverTripSummary() {
+    const card = document.getElementById("driverTripSummaryCard");
+    if (card) card.style.display = "none";
+}
+
+function renderDriverTripSummary() {
+    const card = document.getElementById("driverTripSummaryCard");
+    const body = document.getElementById("driverTripSummaryBody");
+    if (!card || !body) return;
+    const w = workspace();
+    const groupTab = currentTimesheetWorkTabFilter();
+    if (!w || w.code !== "drivers" || isSummary() || (groupTab && groupTab !== "drivers")) {
+        hideDriverTripSummary();
+        body.innerHTML = "";
+        return;
+    }
+    const employees = timesheetEmployeesForView().filter(function (e) {
+        return isDriverTripEmployee(e);
+    });
+    if (!employees.length) {
+        card.style.display = "";
+        body.innerHTML = '<tr><td colspan="3"><div class="empty-row">В группе «Водители» нет сотрудников за этот месяц.</div></td></tr>';
+        return;
+    }
+    card.style.display = "";
+    body.innerHTML = employees.map(function (employee) {
+        const counts = driverTripMonthCounts(employee.id);
+        return "<tr>"
+            + "<td>" + escapeHtml(employee.name || "") + "</td>"
+            + '<td class="num">' + counts.jacobs + "</td>"
+            + '<td class="num">' + counts.apsheronsk + "</td>"
+            + "</tr>";
+    }).join("");
 }
 
 function cellClass(status) {
@@ -30451,10 +30589,14 @@ function renderTimesheet() {
     if (currentWorkspaceIndex === null) return;
     if (isSummary()) {
         renderTimesheetGroupFilter();
+        hideDriverTripSummary();
         renderSummaryOverview();
         return;
     }
-    if (!workspace()) return;
+    if (!workspace()) {
+        hideDriverTripSummary();
+        return;
+    }
 
     renderTimesheetGroupFilter();
     ensureMonthIn(workspace());
@@ -30505,6 +30647,9 @@ function renderTimesheet() {
                     + (record.early730 ? " checked" : "")
                     + ' onchange="setEarlyArrival(\'' + employee.id + '\',' + day + ',this.checked)"> с 7:30</label>';
             }
+            if (!fired && isDriverTripEmployee(employee) && (record.status === "Я" || record.status === "О")) {
+                extra += driverTripCitySelect(employee.id, day, record, fired);
+            }
             body += '<td class="' + cls + '"><div class="day-box">' + statusSelect(employee.id, day, record.status, fired) + extra + "</div></td>";
         }
 
@@ -30547,6 +30692,7 @@ function renderTimesheet() {
         wrap.scrollLeft = scrollLeft;
         wrap.scrollTop = scrollTop;
     }
+    renderDriverTripSummary();
 }
 
 function renderSummaryOverview() {
