@@ -611,6 +611,23 @@
         .spu-panel-block .ps-series-row {
             display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; margin: 0 0 6px;
         }
+        .spu-panel-block .ps-scale {
+            margin: 0 0 8px; padding: 8px; border: 1px solid #e2e8f0;
+            background: #fff; border-radius: 6px;
+        }
+        .spu-panel-block .ps-scale-row {
+            display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 0 0 6px;
+            font-size: 12px; color: #334155;
+        }
+        .spu-panel-block .ps-scale-preview { overflow-x: auto; margin-top: 6px; }
+        .spu-panel-block .ps-scale-preview svg { display: block; width: 100%; min-width: 480px; height: 160px; }
+        .spu-panel-setup .ps-sections-mgr { margin: 0 0 10px; }
+        .spu-panel-setup .ps-sections-list {
+            margin-top: 6px; padding: 8px; border: 1px solid #dbe3ef; border-radius: 8px; background: #fff;
+        }
+        .spu-panel-setup .ps-sections-item {
+            display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 6px;
+        }
         .spu-custom-blocks { margin: 12px 0 0; }
         .spu-custom-blocks h3 {
             margin: 0 0 8px; font-size: 13px; text-transform: uppercase;
@@ -44835,6 +44852,9 @@ const MGMT_DASH_UI_KEY = "worktime_spu_dash_ui_v1";
 let mgmtDashPanel = "opt";
 let mgmtDashWeek = "";
 let mgmtPanelSetupSection = "all";
+/** UI-only: свёрнутые панели масштаба и разделов; в payload не пишутся. */
+let mgmtPanelScaleOpenKey = "";
+let mgmtPanelSectionsMgrOpen = false;
 let mgmtSettingsHub = "";
 let mgmtSettingsLayerTab = "key";
 /** UI-only поиск в «Настройка показателей»; не пишется в payload / saveApp. */
@@ -59604,6 +59624,7 @@ function mgmtDashKpiCol(title, revCode, mpCode, rentCode, weekFrom) {
 }
 
 function mgmtDashOwnerHtml(spuId) {
+    if (!spuId) return "<span>—</span>";
     const canHead = canEditMgmtIndicators() || isAppAdmin() || canOpenManagement();
     const headNow = mgmtDeptHeadId(spuId)
         || (typeof orgManagerForSpuDept === "function" ? orgManagerForSpuDept(spuId) : "");
@@ -59682,6 +59703,15 @@ function mgmtPanelNormalizeKpiItem(raw) {
     return item;
 }
 
+function mgmtPanelClampScalePct(raw) {
+    let n = Number(raw);
+    if (!Number.isFinite(n)) n = 100;
+    n = Math.round(n / 5) * 5;
+    if (n < 10) n = 10;
+    if (n > 100) n = 100;
+    return n;
+}
+
 function mgmtPanelNormalizeSeries(raw) {
     const row = {
         indicator_id: "",
@@ -59699,6 +59729,10 @@ function mgmtPanelNormalizeSeries(raw) {
     if (row.color_custom || row.color) row.color = mgmtNormalizeDisplayColor(row.color || "#4F81BD");
     row.show_legend = raw.show_legend !== false;
     row.show_values = raw.show_values !== false;
+    if (raw.scale_mode === "individual") {
+        row.scale_mode = "individual";
+        if (raw.scale_pct != null && raw.scale_pct !== "") row.scale_pct = mgmtPanelClampScalePct(raw.scale_pct);
+    }
     return row;
 }
 
@@ -59904,10 +59938,142 @@ function ensureMgmtPanelLegacyMigration() {
     }
 }
 
-function mgmtPanelSectionDefs() {
+function mgmtPanelBuiltinSectionDefs() {
     return (typeof mgmtDashPanels === "function" ? mgmtDashPanels() : []).filter(function (p) {
         return p && p.id;
     });
+}
+
+function mgmtPanelNormalizeSectionRow(raw, idx) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = String(raw.id || "").trim();
+    if (!id) return null;
+    const label = String(raw.label || id).replace(/\s+/g, " ").trim() || id;
+    const sort = Number(raw.sort_order);
+    return {
+        id: id,
+        label: label,
+        sort_order: Number.isFinite(sort) ? sort : ((idx + 1) * 10),
+        spu: raw.spu ? String(raw.spu) : ""
+    };
+}
+
+function mgmtPanelSectionDefs() {
+    const stored = appData && appData.management && Array.isArray(appData.management.panel_sections)
+        ? appData.management.panel_sections
+        : null;
+    if (stored && stored.length) {
+        const out = [];
+        const seen = {};
+        stored.forEach(function (raw, idx) {
+            const row = mgmtPanelNormalizeSectionRow(raw, idx);
+            if (!row || seen[row.id]) return;
+            seen[row.id] = 1;
+            out.push(row);
+        });
+        if (out.length) {
+            out.sort(function (a, b) {
+                if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+                return String(a.label || "").localeCompare(String(b.label || ""), "ru");
+            });
+            return out;
+        }
+    }
+    return mgmtPanelBuiltinSectionDefs();
+}
+
+function mgmtPanelMaterializeSections() {
+    ensureManagement();
+    const root = appData.management;
+    if (Array.isArray(root.panel_sections) && root.panel_sections.length) return root.panel_sections;
+    root.panel_sections = mgmtPanelBuiltinSectionDefs().map(function (p, i) {
+        return {
+            id: String(p.id),
+            label: String(p.label || p.id),
+            sort_order: (i + 1) * 10,
+            spu: p.spu ? String(p.spu) : ""
+        };
+    });
+    return root.panel_sections;
+}
+
+function mgmtPanelToggleSectionsMgr() {
+    mgmtPanelSectionsMgrOpen = !mgmtPanelSectionsMgrOpen;
+    renderManagement();
+}
+
+function mgmtPanelAddSection() {
+    const name = prompt("Название нового раздела панели", "");
+    if (name == null) return;
+    const label = String(name || "").replace(/\s+/g, " ").trim();
+    if (!label) return;
+    const list = mgmtPanelMaterializeSections();
+    const ids = list.map(function (p) { return p && p.id; });
+    const maxSort = list.reduce(function (m, p) { return Math.max(m, Number(p && p.sort_order || 0)); }, 0);
+    list.push({
+        id: nextPrefixedId("ps", ids),
+        label: label,
+        sort_order: maxSort + 10,
+        spu: ""
+    });
+    mgmtPanelSectionsMgrOpen = true;
+    saveApp();
+    renderManagement();
+}
+
+function mgmtPanelRenameSection(sectionId) {
+    const cur = mgmtPanelSectionById(sectionId);
+    if (!cur) return;
+    const name = prompt("Новое название раздела", cur.label || "");
+    if (name == null) return;
+    const label = String(name || "").replace(/\s+/g, " ").trim();
+    if (!label) return;
+    const list = mgmtPanelMaterializeSections();
+    const row = list.find(function (p) { return p && String(p.id) === String(sectionId); });
+    if (!row) return;
+    row.label = label;
+    mgmtPanelSectionsMgrOpen = true;
+    saveApp();
+    renderManagement();
+}
+
+function mgmtPanelMoveSection(sectionId, dir) {
+    const list = mgmtPanelMaterializeSections().slice().sort(function (a, b) {
+        return Number(a.sort_order || 0) - Number(b.sort_order || 0);
+    });
+    const idx = list.findIndex(function (p) { return p && String(p.id) === String(sectionId); });
+    const to = idx + (dir < 0 ? -1 : 1);
+    if (idx < 0 || to < 0 || to >= list.length) return;
+    const tmp = list[idx];
+    list[idx] = list[to];
+    list[to] = tmp;
+    list.forEach(function (p, i) { p.sort_order = (i + 1) * 10; });
+    appData.management.panel_sections = list;
+    mgmtPanelSectionsMgrOpen = true;
+    saveApp();
+    renderManagement();
+}
+
+function mgmtPanelSectionsMgrHtml() {
+    let html = '<div class="ps-sections-mgr">'
+        + '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelToggleSectionsMgr()">Управление разделами</button>';
+    if (!mgmtPanelSectionsMgrOpen) return html + "</div>";
+    const sections = mgmtPanelSectionDefs();
+    html += '<div class="ps-sections-list">';
+    sections.forEach(function (p, i) {
+        html += '<div class="ps-sections-item">'
+            + "<strong>" + escapeHtml(p.label) + "</strong>"
+            + '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelRenameSection(\''
+            + escapeAttribute(p.id) + "')\">Переименовать</button>"
+            + '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelMoveSection(\''
+            + escapeAttribute(p.id) + "',-1)\"" + (i === 0 ? " disabled" : "") + ">↑</button>"
+            + '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelMoveSection(\''
+            + escapeAttribute(p.id) + "',1)\"" + (i === sections.length - 1 ? " disabled" : "") + ">↓</button>"
+            + "</div>";
+    });
+    html += '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelAddSection()">+ Добавить раздел</button>';
+    html += "</div></div>";
+    return html;
 }
 
 function mgmtPanelSectionById(id) {
@@ -60326,10 +60492,75 @@ function mgmtPanelSetSeries(blockId, idx, field, value) {
         row.color_custom = true;
     } else if (field === "show_legend" || field === "show_values") {
         row[field] = !!value;
+    } else if (field === "scale_mode") {
+        if (value === "individual") {
+            row.scale_mode = "individual";
+            row.scale_pct = mgmtPanelClampScalePct(row.scale_pct != null ? row.scale_pct : 100);
+        } else {
+            delete row.scale_mode;
+            delete row.scale_pct;
+        }
+    } else if (field === "scale_pct") {
+        row.scale_mode = "individual";
+        row.scale_pct = mgmtPanelClampScalePct(value);
+    } else if (field === "scale_reset") {
+        delete row.scale_mode;
+        delete row.scale_pct;
     }
     b.series[idx] = row;
     saveApp();
     renderManagement();
+}
+
+function mgmtPanelToggleScale(blockId, idx) {
+    const key = String(blockId || "") + ":" + String(idx);
+    mgmtPanelScaleOpenKey = mgmtPanelScaleOpenKey === key ? "" : key;
+    renderManagement();
+}
+
+function mgmtPanelPreviewWeeks() {
+    try { mgmtEnsureDashWeek(); } catch (err) {}
+    const week = mgmtThuWeek(mgmtDashWeek);
+    const weeks = [];
+    for (let i = 7; i >= 0; i--) weeks.push(mgmtShiftThuWeek(week.from, -i));
+    return weeks;
+}
+
+function mgmtPanelScalePanelHtml(block, idx, row) {
+    const key = String(block.block_id || "") + ":" + String(idx);
+    const open = mgmtPanelScaleOpenKey === key;
+    let html = '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelToggleScale(\''
+        + escapeAttribute(block.block_id) + "'," + idx + ')">Масштаб</button>';
+    if (!open) return html;
+    const individual = row.scale_mode === "individual";
+    const pct = individual ? mgmtPanelClampScalePct(row.scale_pct != null ? row.scale_pct : 100) : 100;
+    let preview = { svg: "", legend: "", scaleNote: "" };
+    try {
+        preview = mgmtSvgPanelChart(mgmtPanelPreviewWeeks(), block.series || []);
+    } catch (err) {
+        preview = { svg: '<div class="note">Предпросмотр недоступен</div>', legend: "", scaleNote: "" };
+    }
+    html += '<div class="ps-scale">'
+        + '<div class="ps-scale-row">'
+        + '<label><input type="radio" name="ps-scale-' + escapeAttribute(block.block_id) + "-" + idx + '"'
+        + (individual ? "" : " checked")
+        + ' onchange="mgmtPanelSetSeries(\'' + escapeAttribute(block.block_id) + "'," + idx + ",'scale_mode','standard')\"> Стандартный масштаб</label>"
+        + '<label><input type="radio" name="ps-scale-' + escapeAttribute(block.block_id) + "-" + idx + '"'
+        + (individual ? " checked" : "")
+        + ' onchange="mgmtPanelSetSeries(\'' + escapeAttribute(block.block_id) + "'," + idx + ",'scale_mode','individual')\"> Индивидуальный автоматический масштаб</label>"
+        + "</div>";
+    if (individual) {
+        html += '<div class="ps-scale-row"><label>Высота отображения: <b>' + pct + "%</b>"
+            + '<input type="range" min="10" max="100" step="5" value="' + pct + '"'
+            + ' onchange="mgmtPanelSetSeries(\'' + escapeAttribute(block.block_id) + "'," + idx + ",'scale_pct',this.value)\"></label></div>";
+    }
+    html += '<div class="ps-scale-preview">' + preview.svg + "</div>"
+        + (preview.legend ? '<div class="spu-leg">' + preview.legend + "</div>" : "")
+        + (preview.scaleNote ? '<div class="note" style="margin:4px 0 0">' + escapeHtml(preview.scaleNote) + "</div>" : "")
+        + '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelSetSeries(\''
+        + escapeAttribute(block.block_id) + "'," + idx + ",'scale_reset',true)\">Сбросить</button>"
+        + "</div>";
+    return html;
 }
 
 function mgmtPanelRemoveSeries(blockId, idx) {
@@ -60426,6 +60657,8 @@ function mgmtSvgPanelChart(weeks, seriesCfg) {
             show_legend: norm.show_legend !== false,
             show_values: norm.show_values !== false,
             axis: (it && it.unit === "percent") ? "pct" : "main",
+            scale_mode: norm.scale_mode === "individual" ? "individual" : "",
+            scale_pct: norm.scale_mode === "individual" ? mgmtPanelClampScalePct(norm.scale_pct != null ? norm.scale_pct : 100) : 100,
             values: weeks.map(function (w) { return mgmtDashReadByIndicatorId(norm.indicator_id, w.from).value; })
         };
     });
@@ -60453,6 +60686,15 @@ function mgmtSvgPanelChart(weeks, seriesCfg) {
         const max = (useDual && axis === "pct") ? maxPct : maxMain;
         return padT + innerH - (Math.abs(Number(v)) / max) * (innerH - 8);
     }
+    function yForSeries(s, v) {
+        if (s && s.scale_mode === "individual") {
+            const seriesMax = maxOf(s.values);
+            const pct = mgmtPanelClampScalePct(s.scale_pct);
+            return padT + innerH - (Math.abs(Number(v)) / seriesMax) * (innerH - 8) * (pct / 100);
+        }
+        return yFor(v, s.axis);
+    }
+    const hasIndividualScale = series.some(function (s) { return s.scale_mode === "individual"; });
     const n = weeks.length || 1;
     const groupW = innerW / n;
     const bars = series.filter(function (s) { return s.type === "bar"; });
@@ -60478,7 +60720,7 @@ function mgmtSvgPanelChart(weeks, seriesCfg) {
     bars.forEach(function (s, bi) {
         s.values.forEach(function (v, i) {
             if (v == null || !Number.isFinite(Number(v))) return;
-            const y = yFor(v, s.axis);
+            const y = yForSeries(s, v);
             const h = padT + innerH - y;
             const x = padL + groupW * i + (groupW - barCount * barW - 4) / 2 + bi * (barW + 2);
             svg += '<rect x="' + x + '" y="' + y + '" width="' + barW + '" height="' + h + '" fill="' + escapeAttribute(s.color) + '"/>';
@@ -60494,7 +60736,7 @@ function mgmtSvgPanelChart(weeks, seriesCfg) {
         lineSeries.values.forEach(function (v, i) {
             if (v == null || !Number.isFinite(Number(v))) return;
             const x = padL + groupW * i + groupW / 2;
-            const y = yFor(v, lineSeries.axis);
+            const y = yForSeries(lineSeries, v);
             pts.push({ x: x, y: y, v: v });
             d += (d ? " L " : "M ") + x + " " + y;
         });
@@ -60514,11 +60756,15 @@ function mgmtSvgPanelChart(weeks, seriesCfg) {
         const name = (s.it && s.it.name) || s.indicator_id;
         const kind = s.type === "line" ? "линия" : "столбец";
         const axisNote = useDual ? (s.axis === "pct" ? ", %" : ", сумма") : "";
+        const scaleNote = s.scale_mode === "individual" ? (", инд. " + s.scale_pct + "%") : "";
         return '<span style="margin-right:10px"><span style="display:inline-block;width:10px;height:10px;background:'
             + escapeAttribute(s.color) + ';margin-right:4px;vertical-align:middle"></span>'
-            + escapeHtml(name) + " (" + kind + axisNote + ")</span>";
+            + escapeHtml(name) + " (" + kind + axisNote + scaleNote + ")</span>";
     }).join("");
-    return { svg: svg, legend: legend };
+    const scaleHint = hasIndividualScale
+        ? "Пометка «инд.» — отдельный масштаб; высота не сравнивается с соседними рядами; числа — фактические значения."
+        : "";
+    return { svg: svg, legend: legend, scaleNote: scaleHint };
 }
 
 function renderMgmtPanelSetupHtml() {
@@ -60537,6 +60783,7 @@ function renderMgmtPanelSetupHtml() {
             + '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelAddBlock(\'table\')">+ Добавить таблицу</button>'
             + '<button type="button" class="btn btn-primary btn-small" onclick="saveApp();alert(\'Конфигурация панели сохранена\')">Сохранить</button>'
             + "</div></div>";
+        html += mgmtPanelSectionsMgrHtml();
         html += '<div class="ps-section-tabs">'
             + '<button type="button" class="' + (setupSec === "all" ? "on" : "") + '" onclick="setMgmtPanelSetupSection(\'all\')">Все</button>';
         sections.forEach(function (p) {
@@ -60636,6 +60883,7 @@ function renderMgmtPanelSetupHtml() {
                         + "</select></label>"
                         + '<label>Цвет<input type="color" value="' + escapeAttribute(col) + '" '
                         + 'onchange="mgmtPanelSetSeries(\'' + escapeAttribute(b.block_id) + "'," + si + ",'color',this.value)\"></label>"
+                        + mgmtPanelScalePanelHtml(b, si, row)
                         + '<button type="button" class="btn btn-secondary btn-small" onclick="mgmtPanelRemoveSeries(\''
                         + escapeAttribute(b.block_id) + "'," + si + ')">−</button>'
                         + "</div>"
@@ -60808,6 +61056,7 @@ function renderMgmtCustomPanelBlocksHtml(weekFrom, weeks) {
             + "<h4>" + escapeHtml(b.title || "График") + "</h4>"
             + '<div class="spu-chart-body">' + drawn.svg + "</div>"
             + (drawn.legend ? '<div class="spu-leg">' + drawn.legend + "</div>" : "")
+            + (drawn.scaleNote ? '<div class="spu-leg">' + escapeHtml(drawn.scaleNote) + "</div>" : "")
             + "</div>";
     });
     html += "</div>";
@@ -60818,7 +61067,7 @@ function renderMgmtDashboardHtml() {
     try {
         ensureManagement();
         mgmtEnsureDashWeek();
-        const panels = mgmtDashPanels();
+        const panels = mgmtPanelSectionDefs();
         if (!panels.some(function (p) { return p.id === mgmtDashPanel; })) mgmtDashPanel = "opt";
         const panel = panels.find(function (p) { return p.id === mgmtDashPanel; }) || panels[0];
         const week = mgmtThuWeek(mgmtDashWeek);
