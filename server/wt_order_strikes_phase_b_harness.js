@@ -75,13 +75,29 @@ assert(APP.indexOf("function osApplyDraftPicker(") !== -1, "draft mass picker st
 assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("osApplyDraftPicker") === -1, "no mass picker in saved journal");
 assert(extractFn(APP, "osCommitDraft").indexOf("Вычерки сохранены.") !== -1, "success toast after save");
 assert(extractFn(APP, "osCommitDraft").indexOf("На сервер не сохранены") === -1, "no session-only success");
-assert(extractFn(APP, "osRunStockLoad").indexOf("OS_OPS_BULK_PATH") !== -1, "stock reload uses strikes bulk");
+assert(extractFn(APP, "osRunStockLoad").indexOf("/api/order-strikes/ledger") !== -1, "stock reload persists last ledger");
+assert(extractFn(APP, "osRunStockLoad").indexOf("bulk") !== -1, "stock reload still sends journal bulk");
 assert(extractFn(APP, "osRunStockLoad").indexOf("financeRec.operations.$bulk") === -1, "does not use finance bulk");
 assert(extractFn(APP, "osBuildCreateRows").indexOf("osCanStock()") !== -1, "create applies stock only with stock right");
 assert(extractFn(APP, "osCanAccess").indexOf("osCanView") !== -1, "section access is view right");
 assert(APP.indexOf("orderStrikes: { items: [] }") !== -1, "default journal store");
 assert(APP.indexOf('"orderStrikes.items": "strike_id"') !== -1, "keyed list");
 assert(extractFn(APP, "osClearSessionMemory").indexOf("osMemStockByDate = {}") !== -1, "clears ledger memory");
+assert(extractFn(APP, "osClearSessionMemory").indexOf("osMemStockLastAsOf") !== -1, "clears last stock date");
+assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("osSetView(\\'all\\')") < extractFn(APP, "renderTerritoryOrderStrikes").indexOf("osSetView(\\'in_stock\\')"), "tabs start with all strikes");
+assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("На пересчёт") !== -1, "recount tab present");
+assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("Выдано на пересчёт") !== -1, "issued tab present");
+assert(extractFn(APP, "renderTerritoryOrderStrikes").indexOf("Пересчитано") !== -1, "recount column on in-stock tab");
+assert(extractFn(APP, "osSetRecounted").indexOf("osCanEdit()") !== -1, "recount mark requires edit right");
+assert(extractFn(APP, "osSetRecounted").indexOf("osStrikeInActiveJob") !== -1, "manual mark blocked in active job");
+assert(extractFn(APP, "osBuildCreateRows").indexOf("recounted: false") !== -1, "new strike starts unmarked");
+assert(extractFn(APP, "osRecountTabHtml").indexOf("/api/") === -1, "recount search has no server request");
+assert(extractFn(APP, "exportBackup").indexOf("/api/order-strikes/backup") !== -1, "backup includes strikes aux tables");
+assert(extractFn(APP, "importBackup").indexOf("/api/order-strikes/restore") !== -1, "restore writes strikes aux tables");
+assert(extractFn(APP, "osIssuedTabHtml").indexOf("Скачать") === -1, "issued tab has no download");
+assert(extractFn(APP, "osEnsureAuxData").indexOf("osAuxReady = true") !== -1, "successful aux fetch marks data ready");
+assert(extractFn(APP, "osEnsureAuxData").indexOf("osAuxError") !== -1, "aux fetch error is stored separately");
+assert(extractFn(APP, "osRunStockLoad").indexOf('|| "ledger"') === -1, "stock load error is not the raw ledger token");
 
 [
   "crParseQty", "crLooksLikeQty", "crTrailingNumRe", "crParseProductQtyLine", "crParsePasteBlock",
@@ -159,8 +175,10 @@ global.appData = {
   }
 };
 global.osMemStockByDate = {};
+global.osMemStockLastAsOf = "";
 global.wtCloneJson = function (v) { return JSON.parse(JSON.stringify(v)); };
 assert(osCommitStockLoad(parsedOk), "ledger kept in session memory");
+assert(osMemStockLastAsOf === "2026-12-16", "session remembers last loaded stock date");
 assert(!appData.orderStrikes.byKey && !appData.osMemStockByDate, "full ledger not in appData");
 assert(Object.keys(osMemStockByDate["2026-12-16"].byKey).length === 2, "session ledger has products");
 const reload = osBuildStockReloadRows("2026-12-16");

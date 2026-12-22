@@ -234,7 +234,9 @@ global.appData = {
   }
 };
 global.osMemStockByDate = {};
+global.osMemStockLastAsOf = "";
 assert(osCommitStockLoad(parsedOk), "first stock commit");
+assert(osMemStockLastAsOf === parsedOk.asOf, "last loaded stock date kept in session");
 osApplyStockForDate("2026-12-16");
 assert(appData.orderStrikes.items[0].stock_loaded === true && appData.orderStrikes.items[0].stock_qty === 1020, "lebedushka stock applied");
 assert(appData.orderStrikes.items[1].stock_loaded === true && appData.orderStrikes.items[1].stock_qty === 5, "sugar replaced old 9");
@@ -278,7 +280,7 @@ assert(extractFn(APP, "buildStaffPutPayload").indexOf("orderStrikes") !== -1, "s
 
 assert(APP.indexOf('if (id === "returns" || id === "strikes") id = "office";') !== -1, "hub strikes must not reset");
 assert(extractFn(APP, "osRunStockLoad").indexOf("if (!parsed.ok)") !== -1, "failed parse returns before commit");
-assert(extractFn(APP, "osRunStockLoad").indexOf("osCommitStockLoad(parsed)") !== -1, "commit only after successful parse");
+assert(extractFn(APP, "osRunStockLoad").indexOf("/api/order-strikes/ledger") !== -1, "successful parse saves ledger on server");
 assert(extractFn(APP, "osRunStockLoad").indexOf("osXlsxArrayBufferToMatrix") !== -1, "stock load uses strikes xlsx reader");
 assert(APP.indexOf("function osXlsxSheetToMatrix(") !== -1, "strikes xlsx sheet parser present");
 assert(extractFn(APP, "osXlsxSheetToMatrix").indexOf("<c\\b([^>]*)\\/>") !== -1, "self-closing cells handled");

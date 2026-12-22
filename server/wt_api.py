@@ -22,6 +22,8 @@ from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 from zoneinfo import ZoneInfo
 
+import wt_order_strikes_aux as os_aux
+
 MAX_BODY = 20 * 1024 * 1024
 # Транспорт: gzip крупных JSON GET/HEAD /api/* (см. maybe_gzip_api_response).
 GZIP_MIN_BYTES = 1024
@@ -3677,6 +3679,8 @@ OS_ITEM_FIELDS = frozenset(
         "created_by_user_id",
         "updated_at",
         "updated_by_user_id",
+        "recounted",
+        "recounted_at",
     }
 )
 OS_JOURNAL_FIELDS = (
@@ -3693,6 +3697,8 @@ OS_JOURNAL_FIELDS = (
     "created_by_user_id",
 )
 OS_STOCK_FIELDS = ("stock_qty", "stock_loaded", "stock_as_of_date", "stock_load_id")
+OS_RECOUNT_FIELDS = ("recounted", "recounted_at")
+OS_RECOUNT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 OS_IDENTITY_FIELDS = (
     "strike_id",
     "group_id",
@@ -3720,12 +3726,33 @@ OS_LEDGER_KEYS = frozenset(
 )
 OS_TERRITORY_CODES = frozenset({"office", "warehouse", "drivers"})
 OS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+OS_ACTIVE_RECOUNT_IDS = contextvars.ContextVar("os_active_recount_ids", default=None)
 
 
 class OrderStrikesPutError(Exception):
     def __init__(self, message: str):
         super().__init__(message)
         self.message = message
+
+
+def os_active_recount_ids() -> set[str]:
+    raw = OS_ACTIVE_RECOUNT_IDS.get()
+    if not raw:
+        return set()
+    return set(raw)
+
+
+def os_recount_blocked_by_job(strike_id: str) -> bool:
+    sid = str(strike_id or "").strip()
+    return bool(sid) and sid in os_active_recount_ids()
+
+
+def load_os_active_recount_ids(cur) -> set[str]:
+    try:
+        jobs = os_aux.list_jobs(cur)
+    except Exception:
+        return set()
+    return os_aux.active_strike_ids(jobs)
 
 
 def user_in_order_strikes_territory(user: dict | None) -> bool:
@@ -3820,6 +3847,15 @@ def sanitize_order_strike_item(raw: Any, *, allow_confirmed_stock: bool) -> tupl
         else:
             out["stock_qty"] = None
             out["stock_load_id"] = str(raw.get("stock_load_id") or "")
+    recounted = raw.get("recounted") is True
+    recounted_at = str(raw.get("recounted_at") or "").strip()
+    if recounted:
+        if not OS_RECOUNT_DATE_RE.match(recounted_at):
+            return None, "Дата пересчёта должна быть в формате ГГГГ-ММ-ДД."
+    else:
+        recounted_at = ""
+    out["recounted"] = recounted
+    out["recounted_at"] = recounted_at
     return out, None
 
 
@@ -3847,6 +3883,28 @@ def _os_stock_same(left: dict, right: dict) -> bool:
         if not _same(left.get(key), right.get(key)):
             return False
     return True
+
+
+def _os_recount_norm(row: dict | None) -> tuple[bool, str]:
+    src = row if isinstance(row, dict) else {}
+    flag = src.get("recounted") is True
+    date = str(src.get("recounted_at") or "").strip() if flag else ""
+    return flag, date
+
+
+def _os_recount_same(left: dict, right: dict) -> bool:
+    return _os_recount_norm(left) == _os_recount_norm(right)
+
+
+def _os_copy_recount(dst: dict, src: dict | None) -> dict:
+    flag, date = _os_recount_norm(src)
+    dst["recounted"] = flag
+    dst["recounted_at"] = date
+    return dst
+
+
+def _os_raw_has_recount(raw: Any) -> bool:
+    return isinstance(raw, dict) and ("recounted" in raw or "recounted_at" in raw)
 
 
 def _os_identity_same(left: dict, right: dict) -> bool:
@@ -3917,6 +3975,7 @@ def apply_order_strike_journal_edit(existing: dict, clean: dict) -> tuple[dict |
     out["picker_employee_id"] = str(clean.get("picker_employee_id") or "")
     for key in OS_STOCK_FIELDS:
         out[key] = _clone(existing.get(key))
+    _os_copy_recount(out, existing)
     return out, None
 
 
@@ -3976,9 +4035,16 @@ def merge_order_strikes_put(
                 ):
                     return None, "Подтверждённые остатки может записывать только сотрудник с правом загрузки остатков."
                 clean = _os_unconfirmed_stock(clean)
+            if clean.get("recounted") is True:
+                return None, "Новый вычерк создаётся без отметки пересчёта."
+            _os_copy_recount(clean, None)
             by_id[sid] = clean
             order.append(sid)
             continue
+        if not _os_raw_has_recount(raw):
+            # Старый снимок без новых полей не снимает уже сохранённую отметку.
+            _os_copy_recount(clean, existing)
+        recount_src = {"recounted": clean.get("recounted"), "recounted_at": clean.get("recounted_at")}
         if not _os_journal_same(existing, clean):
             return None, "Сохранённые вычерки нельзя изменять."
         if not _os_stock_same(existing, clean):
@@ -3987,6 +4053,18 @@ def merge_order_strikes_put(
             existing = _clone(existing)
             for key in OS_STOCK_FIELDS:
                 existing[key] = _clone(clean.get(key))
+            existing["updated_at"] = clean.get("updated_at") or existing.get("updated_at")
+            existing["updated_by_user_id"] = clean.get("updated_by_user_id") or existing.get("updated_by_user_id")
+            _os_copy_recount(existing, by_id[sid])
+            by_id[sid] = existing
+            clean = existing
+        if not _os_recount_same(by_id[sid], recount_src):
+            if os_recount_blocked_by_job(sid):
+                return None, "Вычерк входит в активное задание на пересчёт. Завершите его через задание."
+            if not can_edit:
+                return None, "Отметку пересчёта может менять только сотрудник с правом внесения вычерков."
+            existing = _clone(by_id[sid])
+            _os_copy_recount(existing, recount_src)
             existing["updated_at"] = clean.get("updated_at") or existing.get("updated_at")
             existing["updated_by_user_id"] = clean.get("updated_by_user_id") or existing.get("updated_by_user_id")
             by_id[sid] = existing
@@ -5688,8 +5766,12 @@ def apply_state_op(payload: dict, op: dict, user: dict) -> tuple[dict | None, di
             if str(clean.get("strike_id") or "") != strike_id:
                 return None, {"error": "invalid value", "message": "strike_id в теле должен совпадать с путём.", "path": path}
             if isinstance(existing_os, dict):
+                if not _os_raw_has_recount(your_value):
+                    # Старая запись/клиент без новых полей не снимает отметку пересчёта.
+                    _os_copy_recount(clean, existing_os)
                 journal_changed = not _os_journal_same(existing_os, clean)
                 stock_changed = not _os_stock_same(existing_os, clean)
+                recount_changed = not _os_recount_same(existing_os, clean)
                 if journal_changed:
                     if not can_edit:
                         return None, {
@@ -5712,12 +5794,32 @@ def apply_state_op(payload: dict, op: dict, user: dict) -> tuple[dict | None, di
                             "message": "Подтверждённые остатки может записывать только сотрудник с правом загрузки остатков.",
                             "path": path,
                         }
+                    _os_copy_recount(clean, existing_os)
+                elif recount_changed:
+                    if os_recount_blocked_by_job(strike_id):
+                        return None, {
+                            "error": "conflict",
+                            "message": "Вычерк входит в активное задание на пересчёт. Завершите его через задание.",
+                            "path": path,
+                        }
+                    if not can_edit:
+                        return None, {
+                            "error": "forbidden",
+                            "message": "Отметку пересчёта может менять только сотрудник с правом внесения вычерков.",
+                            "path": path,
+                        }
+                    kept = _clone(existing_os)
+                    _os_copy_recount(kept, clean)
+                    clean = kept
                 elif not can_stock and not can_edit:
                     return None, {"error": "forbidden", "message": "Недостаточно прав для этой записи.", "path": path}
                 if journal_changed:
                     # Правка журнала не переносит клиентский остаток: серверная копия важнее.
                     for key in OS_STOCK_FIELDS:
                         clean[key] = _clone(existing_os.get(key))
+                    _os_copy_recount(clean, existing_os)
+                elif stock_changed:
+                    _os_copy_recount(clean, existing_os)
             else:
                 if order_strike_is_deleted(payload, strike_id):
                     return None, {
@@ -5727,6 +5829,13 @@ def apply_state_op(payload: dict, op: dict, user: dict) -> tuple[dict | None, di
                     }
                 if not can_edit:
                     return None, {"error": "forbidden", "message": "Недостаточно прав для внесения вычерков.", "path": path}
+                if clean.get("recounted") is True:
+                    return None, {
+                        "error": "invalid value",
+                        "message": "Новый вычерк создаётся без отметки пересчёта.",
+                        "path": path,
+                    }
+                _os_copy_recount(clean, None)
             your_value = clean
             op = dict(op)
             op["value"] = clean
@@ -7550,7 +7659,11 @@ def handle_post_state_op(environ):
                 if cached is not None:
                     conn.rollback()
                     return json_bytes(cached, "200 OK")
-            next_payload, op_err = apply_state_op(payload, op, user)
+            token = OS_ACTIVE_RECOUNT_IDS.set(load_os_active_recount_ids(cur))
+            try:
+                next_payload, op_err = apply_state_op(payload, op, user)
+            finally:
+                OS_ACTIVE_RECOUNT_IDS.reset(token)
             if op_err is not None:
                 conn.rollback()
                 status = "409 Conflict" if op_err.get("error") in ("conflict", "employee_has_history") else (
@@ -7692,7 +7805,11 @@ def handle_post_state_op_batch(environ):
                 if cached is not None:
                     conn.rollback()
                     return json_bytes(cached, "200 OK")
-            next_payload, results, fatal = apply_state_ops_batch(payload, ops, user, atomic)
+            token = OS_ACTIVE_RECOUNT_IDS.set(load_os_active_recount_ids(cur))
+            try:
+                next_payload, results, fatal = apply_state_ops_batch(payload, ops, user, atomic)
+            finally:
+                OS_ACTIVE_RECOUNT_IDS.reset(token)
             if fatal is not None:
                 conn.rollback()
                 status = "409 Conflict" if fatal.get("error") in ("conflict", "employee_has_history") else (
@@ -9286,10 +9403,21 @@ def handle_put_state(environ):
     before_records = records_map(current_payload)
     catalog_only = is_catalog_only_put_payload(payload)
     t_merge0 = _time.perf_counter()
+    token = None
     try:
+        conn_ids = connect()
+        try:
+            with conn_ids.cursor() as cur_ids:
+                token = OS_ACTIVE_RECOUNT_IDS.set(load_os_active_recount_ids(cur_ids))
+            conn_ids.commit()
+        finally:
+            conn_ids.close()
         stored, denied = prepare_put_payload(current_payload, payload, user)
     except PinPepperMissing:
         return auth_unavailable()
+    finally:
+        if token is not None:
+            OS_ACTIVE_RECOUNT_IDS.reset(token)
     merge_ms = int((_time.perf_counter() - t_merge0) * 1000)
     if denied == "duplicate_pin":
         return json_bytes({"error": "duplicate pin"}, "400 Bad Request")
@@ -9681,6 +9809,365 @@ def handle_create_employee(environ):
         conn.close()
 
 
+def _os_aux_user(environ):
+    user_id, err = require_session(environ)
+    if err:
+        return None, None, err
+    state, err = load_state_or_error()
+    if err:
+        return None, None, err
+    payload = state.get("payload") if state else None
+    if not isinstance(payload, dict):
+        payload = {}
+    user = current_user_from_state(environ, payload, user_id)
+    if not user:
+        return None, None, json_bytes({"error": "unauthorized"}, "401 Unauthorized")
+    return user, payload, None
+
+
+def handle_get_order_strikes_ledger(environ):
+    user, _payload, err = _os_aux_user(environ)
+    if err:
+        return err
+    if not user_can_view_order_strikes(user):
+        return json_bytes({"error": "forbidden", "message": "Недостаточно прав для просмотра остатков."}, "403 Forbidden")
+    try:
+        conn = connect()
+    except Exception:
+        return db_unavailable()
+    try:
+        with conn.cursor() as cur:
+            ledger = os_aux.load_ledger(cur)
+        conn.commit()
+        return json_bytes({"ok": True, "ledger": ledger})
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return db_unavailable()
+    finally:
+        conn.close()
+
+
+def handle_post_order_strikes_ledger(environ):
+    raw = read_body(environ)
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json_bytes({"error": "invalid json"}, "400 Bad Request")
+    if not isinstance(data, dict):
+        return json_bytes({"error": "body must be an object"}, "400 Bad Request")
+    user_id, err = require_session(environ)
+    if err:
+        return err
+    try:
+        conn = connect()
+    except Exception:
+        return db_unavailable()
+    try:
+        with conn.cursor() as cur:
+            state = fetch_state_for_update(cur)
+            payload = state.get("payload") if isinstance(state.get("payload"), dict) else {}
+            user = current_user_from_state(environ, payload, user_id)
+            if not user:
+                conn.rollback()
+                return json_bytes({"error": "unauthorized"}, "401 Unauthorized")
+            if not user_can_stock_order_strikes(user):
+                conn.rollback()
+                return json_bytes({"error": "forbidden", "message": "Недостаточно прав для загрузки остатков."}, "403 Forbidden")
+            as_of = str(data.get("as_of_date") or "").strip()
+            load_id = str(data.get("load_id") or "").strip()
+            by_key, key_err = os_aux.sanitize_by_key(data.get("by_key"))
+            if not as_of or not os_aux.OS_AUX_DATE_RE.match(as_of) or not load_id or key_err or not by_key:
+                conn.rollback()
+                return json_bytes({"error": "invalid value", "message": key_err or "Нужны дата остатков и полный остаток."}, "400 Bad Request")
+            next_payload = payload
+            bulk = data.get("bulk")
+            if bulk:
+                applied, bulk_err = apply_order_strikes_bulk(payload, bulk, user)
+                if bulk_err is not None:
+                    conn.rollback()
+                    status = "409 Conflict" if bulk_err.get("error") == "conflict" else (
+                        "403 Forbidden" if bulk_err.get("error") == "forbidden" else "400 Bad Request"
+                    )
+                    return json_bytes(bulk_err, status)
+                next_payload = applied if applied is not None else payload
+                expected = int(state.get("version") or 0)
+                row = persist_payload(cur, next_payload, expected, str(user.get("user_id") or ""))
+                if not row:
+                    latest = fetch_state(cur)
+                    conn.rollback()
+                    return json_bytes(conflict_body(latest), "409 Conflict")
+            else:
+                os_aux.bump_app_state_version(cur, str(user.get("user_id") or ""))
+            ledger = os_aux.save_ledger(cur, as_of, load_id, by_key, str(user.get("user_id") or ""))
+        conn.commit()
+        return json_bytes({"ok": True, "ledger": ledger, "orderStrikes": sanitize_order_strikes_root(next_payload.get("orderStrikes"))})
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return db_unavailable()
+    finally:
+        conn.close()
+
+
+def handle_get_order_strikes_recount_jobs(environ):
+    user, _payload, err = _os_aux_user(environ)
+    if err:
+        return err
+    if not user_can_view_order_strikes(user):
+        return json_bytes({"error": "forbidden", "message": "Недостаточно прав для просмотра заданий."}, "403 Forbidden")
+    try:
+        conn = connect()
+    except Exception:
+        return db_unavailable()
+    try:
+        with conn.cursor() as cur:
+            jobs = os_aux.list_jobs(cur)
+        conn.commit()
+        return json_bytes({"ok": True, "jobs": jobs})
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return db_unavailable()
+    finally:
+        conn.close()
+
+
+def handle_post_order_strikes_recount_jobs(environ):
+    import uuid
+
+    raw = read_body(environ)
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json_bytes({"error": "invalid json"}, "400 Bad Request")
+    if not isinstance(data, dict):
+        return json_bytes({"error": "body must be an object"}, "400 Bad Request")
+    user_id, err = require_session(environ)
+    if err:
+        return err
+    try:
+        conn = connect()
+    except Exception:
+        return db_unavailable()
+    try:
+        with conn.cursor() as cur:
+            state = fetch_state_for_update(cur)
+            payload = state.get("payload") if isinstance(state.get("payload"), dict) else {}
+            user = current_user_from_state(environ, payload, user_id)
+            if not user:
+                conn.rollback()
+                return json_bytes({"error": "unauthorized"}, "401 Unauthorized")
+            if not user_can_edit_order_strikes(user):
+                conn.rollback()
+                return json_bytes({"error": "forbidden", "message": "Недостаточно прав для выдачи задания."}, "403 Forbidden")
+            source = str(data.get("source") or "all").strip() or "all"
+            assignee = str(data.get("assignee_employee_id") or "").strip()
+            if not assignee:
+                conn.rollback()
+                return json_bytes({"error": "invalid value", "message": "Укажите, кому поручить пересчёт."}, "400 Bad Request")
+            jobs = os_aux.list_jobs(cur)
+            busy = os_aux.active_strike_ids(jobs)
+            ledger = os_aux.load_ledger(cur)
+            required = os_aux.build_required_items(payload, source, busy, ledger)
+            extra, extra_err = os_aux.sanitize_extra_items(
+                data.get("extra_items"),
+                {str(item.get("key") or "") for item in required},
+            )
+            if extra_err:
+                conn.rollback()
+                return json_bytes({"error": "invalid value", "message": extra_err}, "400 Bad Request")
+            if not required and not extra:
+                conn.rollback()
+                return json_bytes({"error": "invalid value", "message": "Нет позиций для выдачи на пересчёт."}, "400 Bad Request")
+            job = os_aux.insert_job(
+                cur,
+                {
+                    "job_id": "osjob_" + uuid.uuid4().hex[:16],
+                    "issued_date": datetime.now(timezone.utc).date().isoformat(),
+                    "issued_by_user_id": str(user.get("user_id") or ""),
+                    "assignee_employee_id": assignee,
+                    "status": "issued",
+                    "required_items": required,
+                    "extra_items": extra or [],
+                },
+            )
+            os_aux.bump_app_state_version(cur, str(user.get("user_id") or ""))
+        conn.commit()
+        return json_bytes({"ok": True, "job": job})
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return db_unavailable()
+    finally:
+        conn.close()
+
+
+def handle_post_order_strikes_recount_job_action(environ, job_id: str, action: str):
+    raw = read_body(environ)
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json_bytes({"error": "invalid json"}, "400 Bad Request")
+    if not isinstance(data, dict):
+        return json_bytes({"error": "body must be an object"}, "400 Bad Request")
+    user_id, err = require_session(environ)
+    if err:
+        return err
+    try:
+        conn = connect()
+    except Exception:
+        return db_unavailable()
+    try:
+        with conn.cursor() as cur:
+            state = fetch_state_for_update(cur)
+            payload = state.get("payload") if isinstance(state.get("payload"), dict) else {}
+            user = current_user_from_state(environ, payload, user_id)
+            if not user:
+                conn.rollback()
+                return json_bytes({"error": "unauthorized"}, "401 Unauthorized")
+            if not user_can_edit_order_strikes(user):
+                conn.rollback()
+                return json_bytes({"error": "forbidden", "message": "Недостаточно прав для изменения задания."}, "403 Forbidden")
+            job = os_aux.get_job(cur, job_id)
+            if not job:
+                conn.rollback()
+                return json_bytes({"error": "not found", "message": "Задание не найдено."}, "404 Not Found")
+            try:
+                expected_v = int(data.get("expected_v") if data.get("expected_v") is not None else -1)
+            except (TypeError, ValueError):
+                expected_v = -1
+            if expected_v != int(job.get("version") or 0):
+                conn.rollback()
+                return json_bytes({"error": "conflict", "message": "Задание уже изменено другим пользователем.", "job": job}, "409 Conflict")
+            status = str(job.get("status") or "")
+            uid = str(user.get("user_id") or "")
+            if action == "cancel":
+                if status not in os_aux.OS_JOB_ACTIVE:
+                    conn.rollback()
+                    return json_bytes({"error": "invalid value", "message": "Отменить можно только незавершённое задание."}, "400 Bad Request")
+                job["status"] = "cancelled"
+                saved = os_aux.update_job(cur, job, expected_v)
+                if not saved:
+                    conn.rollback()
+                    return json_bytes({"error": "conflict", "message": "Задание уже изменено другим пользователем."}, "409 Conflict")
+                os_aux.bump_app_state_version(cur, uid)
+                conn.commit()
+                return json_bytes({"ok": True, "job": saved})
+            if action != "complete":
+                conn.rollback()
+                return json_bytes({"error": "not found"}, "404 Not Found")
+            if status not in os_aux.OS_JOB_ACTIVE:
+                conn.rollback()
+                return json_bytes({"error": "invalid value", "message": "Завершить можно только незавершённое задание."}, "400 Bad Request")
+            complete_keys = data.get("complete_keys")
+            if complete_keys is not None and not isinstance(complete_keys, list):
+                conn.rollback()
+                return json_bytes({"error": "invalid value", "message": "Список завершаемых позиций должен быть массивом."}, "400 Bad Request")
+            job, strike_ids = os_aux.apply_complete(job, complete_keys)
+            today = datetime.now(timezone.utc).date().isoformat()
+            next_payload = os_aux.mark_strikes_recounted(payload, strike_ids, uid, today)
+            for sid in strike_ids:
+                next_payload = bump_record_meta(next_payload, "orderStrikes.items." + sid, uid, exclusive=True)
+            if strike_ids:
+                next_payload = bump_record_meta(next_payload, "orderStrikes.items", uid, exclusive=True)
+                expected = int(state.get("version") or 0)
+                row = persist_payload(cur, next_payload, expected, uid)
+                if not row:
+                    latest = fetch_state(cur)
+                    conn.rollback()
+                    return json_bytes(conflict_body(latest), "409 Conflict")
+            else:
+                os_aux.bump_app_state_version(cur, uid)
+            saved = os_aux.update_job(cur, job, expected_v)
+            if not saved:
+                conn.rollback()
+                return json_bytes({"error": "conflict", "message": "Задание уже изменено другим пользователем."}, "409 Conflict")
+        conn.commit()
+        return json_bytes({
+            "ok": True,
+            "job": saved,
+            "orderStrikes": sanitize_order_strikes_root(next_payload.get("orderStrikes") if strike_ids else payload.get("orderStrikes")),
+        })
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return db_unavailable()
+    finally:
+        conn.close()
+
+
+def handle_get_order_strikes_backup(environ):
+    user, _payload, err = _os_aux_user(environ)
+    if err:
+        return err
+    if not (is_app_admin(user) or user_can_view_order_strikes(user)):
+        return json_bytes({"error": "forbidden"}, "403 Forbidden")
+    try:
+        conn = connect()
+    except Exception:
+        return db_unavailable()
+    try:
+        with conn.cursor() as cur:
+            blob = os_aux.backup_blob(cur)
+        conn.commit()
+        return json_bytes({"ok": True, **blob})
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return db_unavailable()
+    finally:
+        conn.close()
+
+
+def handle_post_order_strikes_restore(environ):
+    raw = read_body(environ)
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json_bytes({"error": "invalid json"}, "400 Bad Request")
+    if not isinstance(data, dict):
+        return json_bytes({"error": "body must be an object"}, "400 Bad Request")
+    user, _payload, err = _os_aux_user(environ)
+    if err:
+        return err
+    if not is_app_admin(user):
+        return json_bytes({"error": "forbidden", "message": "Восстановление заданий доступно только администратору."}, "403 Forbidden")
+    try:
+        conn = connect()
+    except Exception:
+        return db_unavailable()
+    try:
+        with conn.cursor() as cur:
+            ok, restore_err = os_aux.restore_blob(cur, data, str(user.get("user_id") or ""))
+            if not ok:
+                conn.rollback()
+                return json_bytes({"error": "invalid value", "message": restore_err or "Не удалось восстановить задания."}, "400 Bad Request")
+            os_aux.bump_app_state_version(cur, str(user.get("user_id") or ""))
+        conn.commit()
+        return json_bytes({"ok": True})
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return db_unavailable()
+    finally:
+        conn.close()
+
+
 def application(environ, start_response):
     method = (environ.get("REQUEST_METHOD") or "GET").upper()
     path = environ.get("PATH_INFO") or "/"
@@ -9716,6 +10203,25 @@ def application(environ, start_response):
             status, headers, body = handle_reserve_employee_id(environ)
         elif method == "POST" and path == "/api/employees":
             status, headers, body = handle_create_employee(environ)
+        elif method == "GET" and path == "/api/order-strikes/ledger":
+            status, headers, body = handle_get_order_strikes_ledger(environ)
+        elif method == "POST" and path == "/api/order-strikes/ledger":
+            status, headers, body = handle_post_order_strikes_ledger(environ)
+        elif method == "GET" and path == "/api/order-strikes/recount-jobs":
+            status, headers, body = handle_get_order_strikes_recount_jobs(environ)
+        elif method == "POST" and path == "/api/order-strikes/recount-jobs":
+            status, headers, body = handle_post_order_strikes_recount_jobs(environ)
+        elif method == "GET" and path == "/api/order-strikes/backup":
+            status, headers, body = handle_get_order_strikes_backup(environ)
+        elif method == "POST" and path == "/api/order-strikes/restore":
+            status, headers, body = handle_post_order_strikes_restore(environ)
+        elif method == "POST" and path.startswith("/api/order-strikes/recount-jobs/"):
+            rest = path[len("/api/order-strikes/recount-jobs/") :]
+            parts = [p for p in rest.split("/") if p]
+            if len(parts) == 2 and parts[1] in ("complete", "cancel"):
+                status, headers, body = handle_post_order_strikes_recount_job_action(environ, parts[0], parts[1])
+            else:
+                status, headers, body = json_bytes({"error": "not found"}, "404 Not Found")
         elif method == "OPTIONS" and path.startswith("/api/"):
             status, headers, body = "204 No Content", [("Content-Length", "0")], b""
         elif method == "GET":

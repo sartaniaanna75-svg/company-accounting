@@ -112,6 +112,114 @@ class FakeCursor:
         if "SELECT 1" in text:
             self._row = (1,)
             return
+        if text.startswith("CREATE TABLE IF NOT EXISTS order_strikes_"):
+            self.store.setdefault("os_ledger", {
+                "as_of_date": "",
+                "load_id": "",
+                "by_key": {},
+                "loaded_at": "",
+                "loaded_by": "",
+                "version": 0,
+            })
+            self.store.setdefault("os_jobs", {})
+            self._row = None
+            self._rows = []
+            return
+        if text.startswith("INSERT INTO order_strikes_ledger") and not params:
+            self.store.setdefault("os_ledger", {
+                "as_of_date": "",
+                "load_id": "",
+                "by_key": {},
+                "loaded_at": "",
+                "loaded_by": "",
+                "version": 0,
+            })
+            self._row = None
+            return
+        if "FROM order_strikes_ledger" in text:
+            led = self.store.get("os_ledger") or {
+                "as_of_date": "",
+                "load_id": "",
+                "by_key": {},
+                "loaded_at": "",
+                "loaded_by": "",
+                "version": 0,
+            }
+            self._row = (
+                led.get("as_of_date") or "",
+                led.get("load_id") or "",
+                led.get("by_key") or {},
+                led.get("loaded_at") or "",
+                led.get("loaded_by") or "",
+                int(led.get("version") or 0),
+            )
+            return
+        if text.startswith("INSERT INTO order_strikes_ledger"):
+            as_of, load_id, by_key_raw, loaded_by, version = params
+            by_key = json.loads(by_key_raw) if isinstance(by_key_raw, str) else (by_key_raw or {})
+            self.store["os_ledger"] = {
+                "as_of_date": as_of,
+                "load_id": load_id,
+                "by_key": by_key,
+                "loaded_at": datetime.now(timezone.utc).isoformat(),
+                "loaded_by": loaded_by,
+                "version": int(version or 0),
+            }
+            self._row = None
+            return
+        if text.startswith("UPDATE order_strikes_ledger"):
+            led = self.store.setdefault("os_ledger", {})
+            led["as_of_date"] = ""
+            led["load_id"] = ""
+            led["by_key"] = {}
+            led["loaded_by"] = params[0] if params else ""
+            led["version"] = int(led.get("version") or 0) + 1
+            self._row = None
+            return
+        if "FROM order_strikes_recount_jobs" in text and "WHERE job_id" in text:
+            job = (self.store.get("os_jobs") or {}).get(params[0])
+            self._row = self._os_job_tuple(job) if job else None
+            return
+        if "FROM order_strikes_recount_jobs" in text:
+            jobs = list((self.store.get("os_jobs") or {}).values())
+            jobs.sort(key=lambda item: (str(item.get("issued_at") or ""), str(item.get("job_id") or "")), reverse=True)
+            self._rows = [self._os_job_tuple(job) for job in jobs]
+            self._row = self._rows[0] if self._rows else None
+            return
+        if text.startswith("INSERT INTO order_strikes_recount_jobs"):
+            job_id, issued_date, issued_by, assignee, status, req_raw, extra_raw = params
+            now = datetime.now(timezone.utc).isoformat()
+            self.store.setdefault("os_jobs", {})[job_id] = {
+                "job_id": job_id,
+                "issued_date": issued_date,
+                "issued_at": now,
+                "issued_by_user_id": issued_by,
+                "assignee_employee_id": assignee,
+                "status": status,
+                "required_items": json.loads(req_raw) if isinstance(req_raw, str) else (req_raw or []),
+                "extra_items": json.loads(extra_raw) if isinstance(extra_raw, str) else (extra_raw or []),
+                "version": 1,
+                "updated_at": now,
+            }
+            self._row = None
+            return
+        if text.startswith("UPDATE order_strikes_recount_jobs"):
+            status, req_raw, extra_raw, job_id, expected_v = params
+            job = (self.store.get("os_jobs") or {}).get(job_id)
+            if not job or int(job.get("version") or 0) != int(expected_v):
+                self._row = None
+                return
+            job["status"] = status
+            job["required_items"] = json.loads(req_raw) if isinstance(req_raw, str) else (req_raw or [])
+            job["extra_items"] = json.loads(extra_raw) if isinstance(extra_raw, str) else (extra_raw or [])
+            job["version"] = int(job.get("version") or 0) + 1
+            job["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._row = None
+            return
+        if text.startswith("DELETE FROM order_strikes_recount_jobs"):
+            self.store["os_jobs"] = {}
+            self._row = None
+            return
         if text.startswith("INSERT INTO app_state"):
             self._row = None
             return
@@ -159,6 +267,12 @@ class FakeCursor:
         if text.startswith("DELETE FROM app_sessions") and "token_hash" in text:
             (self.store.setdefault("sessions", {})).pop(params[0], None)
             self._row = None
+            return
+        if text.startswith("UPDATE app_state") and "SET version = version + 1" in text and "payload" not in text:
+            self.store["version"] = int(self.store["version"]) + 1
+            self.store["updated_by"] = params[0] if params else ""
+            self.store["updated_at"] = datetime.now(timezone.utc)
+            self._row = (self.store["version"],)
             return
         if text.startswith("UPDATE app_state"):
             if int(self.store["version"]) != int(params[-1]):
@@ -220,9 +334,29 @@ class FakeCursor:
             )
             return
         self._row = None
+        self._rows = []
+
+    def _os_job_tuple(self, job):
+        return (
+            job.get("job_id") or "",
+            job.get("issued_date") or "",
+            job.get("issued_at") or "",
+            job.get("issued_by_user_id") or "",
+            job.get("assignee_employee_id") or "",
+            job.get("status") or "",
+            job.get("required_items") or [],
+            job.get("extra_items") or [],
+            int(job.get("version") or 0),
+            job.get("updated_at") or "",
+        )
 
     def fetchone(self):
         return self._row
+
+    def fetchall(self):
+        if getattr(self, "_rows", None):
+            return list(self._rows)
+        return [self._row] if self._row else []
 
     def __enter__(self):
         return self
@@ -16718,6 +16852,404 @@ class WtOrderStrikesPhaseBTests(unittest.TestCase):
         self.assertNotIn("hadOrderStrikes", src)
         self.assertIn("osClearSessionMemory", src)
         self.assertNotIn("osMemStockByDate", src[src.find("function exportBackup("):src.find("function importBackup(")])
+        node = os.environ.get("WT_NODE") or "node"
+        for harness_name in (
+            "wt_order_strikes_phase_a_harness.js",
+            "wt_order_strikes_phase_b_harness.js",
+            "wt_order_strikes_recount_harness.js",
+        ):
+            harness = root / "server" / harness_name
+            self.assertTrue(harness.is_file(), harness)
+            try:
+                proc = subprocess.run(
+                    [node, str(harness)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except FileNotFoundError:
+                self.skipTest("node недоступен для harness вычерков")
+            self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
+    def test_recount_mark_persist_uncheck_and_new_strike(self):
+        cookie, _ = self.login("usr_os_edit", "4412")
+        st, data, *_ = self.op(cookie, "orderStrikes.items.os_rc1", _os_strike("os_rc1"), key="rc1")
+        self.assertTrue(st.startswith("200"), data)
+        saved = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertFalse(saved.get("recounted"))
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rc1")
+        marked = _os_strike("os_rc1", recounted=True, recounted_at="2026-12-21")
+        st_m, data_m, *_ = self.op(cookie, "orderStrikes.items.os_rc1", marked, expected_v=rec_v, key="rc2")
+        self.assertTrue(st_m.startswith("200"), data_m)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertTrue(row.get("recounted"))
+        self.assertEqual(row.get("recounted_at"), "2026-12-21")
+        rec_v2 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rc1")
+        unmarked = _os_strike("os_rc1", recounted=False, recounted_at="")
+        st_u, data_u, *_ = self.op(cookie, "orderStrikes.items.os_rc1", unmarked, expected_v=rec_v2, key="rc3")
+        self.assertTrue(st_u.startswith("200"), data_u)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertFalse(row.get("recounted"))
+        self.assertEqual(row.get("recounted_at") or "", "")
+        rec_v3 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rc1")
+        marked2 = _os_strike("os_rc1", recounted=True, recounted_at="2026-12-21")
+        st_m2, *_ = self.op(cookie, "orderStrikes.items.os_rc1", marked2, expected_v=rec_v3, key="rc4")
+        self.assertTrue(st_m2.startswith("200"), st_m2)
+        get_cookie, _ = self.login("usr_os_view", "4411")
+        st_get, data_get, *_ = call("GET", "/api/state", cookie=get_cookie)
+        self.assertTrue(st_get.startswith("200"), st_get)
+        items = ((data_get.get("payload") or {}).get("orderStrikes") or {}).get("items") or []
+        got = next(r for r in items if r.get("strike_id") == "os_rc1")
+        self.assertTrue(got.get("recounted"))
+        self.assertEqual(got.get("recounted_at"), "2026-12-21")
+        st_new, *_ = self.op(
+            cookie,
+            "orderStrikes.items.os_rc2",
+            _os_strike("os_rc2", product_name="Сахар"),
+            key="rc5",
+        )
+        self.assertTrue(st_new.startswith("200"), st_new)
+        rows = {r["strike_id"]: r for r in self.store["payload"]["orderStrikes"]["items"]}
+        self.assertTrue(rows["os_rc1"].get("recounted"))
+        self.assertFalse(rows["os_rc2"].get("recounted"))
+        st_inherit, *_ = self.op(
+            cookie,
+            "orderStrikes.items.os_rc3",
+            _os_strike("os_rc3", recounted=True, recounted_at="2026-12-21"),
+            key="rc6",
+        )
+        self.assertTrue(st_inherit.startswith("400"), st_inherit)
+
+    def test_recount_rights_picker_bulk_and_old_row(self):
+        both, _ = self.login("usr_os_both", "4414")
+        self.op(both, "orderStrikes.items.os_rk", _os_strike("os_rk", stock_loaded=True, stock_qty=5, stock_load_id="ldk"), key="rk1")
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rk")
+        marked = _os_strike(
+            "os_rk",
+            stock_loaded=True,
+            stock_qty=5,
+            stock_load_id="ldk",
+            recounted=True,
+            recounted_at="2026-12-21",
+        )
+        st_m, *_ = self.op(both, "orderStrikes.items.os_rk", marked, expected_v=rec_v, key="rk2")
+        self.assertTrue(st_m.startswith("200"), st_m)
+        rec_v2 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rk")
+        view, _ = self.login("usr_os_view", "4411")
+        st_view, *_ = self.op(view, "orderStrikes.items.os_rk", marked, expected_v=rec_v2, key="rk-view")
+        self.assertTrue(st_view.startswith("403"), st_view)
+        stock, _ = self.login("usr_os_stock", "4413")
+        st_stock, *_ = self.op(
+            stock,
+            "orderStrikes.items.os_rk",
+            _os_strike("os_rk", stock_loaded=True, stock_qty=5, stock_load_id="ldk", recounted=False, recounted_at=""),
+            expected_v=rec_v2,
+            key="rk-stock",
+        )
+        self.assertTrue(st_stock.startswith("403"), st_stock)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertTrue(row.get("recounted"))
+        picker = _os_strike(
+            "os_rk",
+            picker_employee_id="e_other",
+            stock_loaded=True,
+            stock_qty=99,
+            stock_load_id="hack",
+        )
+        st_p, data_p, *_ = self.op(both, "orderStrikes.items.os_rk", picker, expected_v=rec_v2, key="rk-pick")
+        self.assertTrue(st_p.startswith("200"), data_p)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertEqual(row.get("picker_employee_id"), "e_other")
+        self.assertTrue(row.get("recounted"))
+        self.assertEqual(row.get("recounted_at"), "2026-12-21")
+        self.assertEqual(float(row.get("stock_qty")), 5.0)
+        rec_v3 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rk")
+        bulk = {
+            "as_of_date": "2026-12-16",
+            "stock_load_id": "ldk2",
+            "items": [
+                {
+                    "expected_v": rec_v3,
+                    "value": _os_strike("os_rk", picker_employee_id="e_other", stock_loaded=True, stock_qty=8, stock_load_id="ldk2"),
+                }
+            ],
+        }
+        st_b, data_b, *_ = self.op(both, "orderStrikes.items.$bulk", bulk, key="rk-bulk")
+        self.assertTrue(st_b.startswith("200"), data_b)
+        row = self.store["payload"]["orderStrikes"]["items"][0]
+        self.assertEqual(float(row.get("stock_qty")), 8.0)
+        self.assertTrue(row.get("recounted"))
+        self.assertEqual(row.get("recounted_at"), "2026-12-21")
+        old = _os_strike("os_old")
+        old.pop("recounted", None)
+        old.pop("recounted_at", None)
+        self.store["payload"]["orderStrikes"]["items"].append(old)
+        get_cookie, _ = self.login("usr_os_view", "4411")
+        st_get, data_get, *_ = call("GET", "/api/state", cookie=get_cookie)
+        self.assertTrue(st_get.startswith("200"), st_get)
+        items = ((data_get.get("payload") or {}).get("orderStrikes") or {}).get("items") or []
+        got_old = next(r for r in items if r.get("strike_id") == "os_old")
+        self.assertFalse(got_old.get("recounted"))
+        stored_old = next(r for r in self.store["payload"]["orderStrikes"]["items"] if r.get("strike_id") == "os_old")
+        self.assertNotIn("recounted", stored_old)
+        edit, _ = self.login("usr_os_edit", "4412")
+        rec_old = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_old")
+        st_old, data_old, *_ = self.op(
+            edit,
+            "orderStrikes.items.os_old",
+            _os_strike("os_old", picker_employee_id="e_wh2"),
+            expected_v=rec_old,
+            key="rk-old",
+        )
+        self.assertTrue(st_old.startswith("200"), data_old)
+        stored_old = next(r for r in self.store["payload"]["orderStrikes"]["items"] if r.get("strike_id") == "os_old")
+        self.assertEqual(stored_old.get("picker_employee_id"), "e_wh2")
+        self.assertFalse(stored_old.get("recounted"))
+        rec_v4 = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rk")
+        st_conflict, *_ = self.op(
+            both,
+            "orderStrikes.items.os_rk",
+            _os_strike("os_rk", picker_employee_id="e_other", stock_loaded=True, stock_qty=8, recounted=False, recounted_at=""),
+            expected_v=0,
+            key="rk-conflict",
+        )
+        self.assertTrue(st_conflict.startswith("409"), st_conflict)
+        row = next(r for r in self.store["payload"]["orderStrikes"]["items"] if r.get("strike_id") == "os_rk")
+        self.assertTrue(row.get("recounted"))
+        self.assertEqual(rec_v4, wt_api.record_version(self.store["payload"], "orderStrikes.items.os_rk"))
+
+    def test_stale_put_without_recount_fields_keeps_mark(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        self.op(cookie, "orderStrikes.items.os_sp", _os_strike("os_sp"), key="sp1")
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_sp")
+        marked = _os_strike("os_sp", recounted=True, recounted_at="2026-12-21")
+        st, *_ = self.op(cookie, "orderStrikes.items.os_sp", marked, expected_v=rec_v, key="sp2")
+        self.assertTrue(st.startswith("200"), st)
+        admin_cookie, _ = self.login()
+        stale = json.loads(json.dumps(self.store["payload"]))
+        stale["orderStrikes"] = {"items": [_os_strike("os_sp")]}
+        stale["_wt_records"] = {}
+        st_put, *_ = call(
+            "PUT",
+            "/api/state",
+            {"version": int(self.store["version"]), "payload": stale},
+            cookie=admin_cookie,
+        )
+        self.assertTrue(st_put.startswith("200"), st_put)
+        row = next(r for r in self.store["payload"]["orderStrikes"]["items"] if r.get("strike_id") == "os_sp")
+        self.assertTrue(row.get("recounted"))
+        self.assertEqual(row.get("recounted_at"), "2026-12-21")
+
+
+class WtOrderStrikesAuxTests(unittest.TestCase):
+    """Полный остаток и задания на пересчёт вне общего state. FakeConn."""
+
+    setUp = WtOrderStrikesPhaseBTests.setUp
+    tearDown = WtOrderStrikesPhaseBTests.tearDown
+    login = WtOrderStrikesPhaseBTests.login
+    op = WtOrderStrikesPhaseBTests.op
+
+
+    def _ledger_body(self, **extra):
+        body = {
+            "as_of_date": "2026-12-16",
+            "load_id": "ld-aux",
+            "by_key": {"Сахар": 9, "Мука": 3},
+        }
+        body.update(extra)
+        return body
+
+    def test_ledger_persists_outside_state_and_survives_reload(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        st, data, *_ = call("POST", "/api/order-strikes/ledger", self._ledger_body(), cookie=cookie)
+        self.assertTrue(st.startswith("200"), data)
+        st_get, got, *_ = call("GET", "/api/order-strikes/ledger", cookie=cookie)
+        self.assertTrue(st_get.startswith("200"), got)
+        self.assertEqual(got["ledger"]["as_of_date"], "2026-12-16")
+        self.assertEqual(float(got["ledger"]["by_key"]["Сахар"]), 9.0)
+        st_state, state, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(st_state.startswith("200"), state)
+        payload = state.get("payload") or {}
+        dumped = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("osMemStockByDate", dumped)
+        self.assertNotIn("order_strikes_ledger", dumped)
+        self.assertNotIn('"by_key"', dumped)
+        self.assertFalse(wt_api.payload_has_order_strikes_ledger(payload.get("orderStrikes")))
+
+    def test_failed_ledger_keeps_previous(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        st, data, *_ = call("POST", "/api/order-strikes/ledger", self._ledger_body(), cookie=cookie)
+        self.assertTrue(st.startswith("200"), data)
+        st_bad, bad, *_ = call(
+            "POST",
+            "/api/order-strikes/ledger",
+            self._ledger_body(by_key={"Сахар": "нет"}),
+            cookie=cookie,
+        )
+        self.assertTrue(st_bad.startswith("400"), bad)
+        st_get, got, *_ = call("GET", "/api/order-strikes/ledger", cookie=cookie)
+        self.assertEqual(float(got["ledger"]["by_key"]["Сахар"]), 9.0)
+        self.assertEqual(got["ledger"]["load_id"], "ld-aux")
+
+    def test_issue_dedup_complete_all_linked_and_new_same_name_stays_open(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        self.op(cookie, "orderStrikes.items.os_d1", _os_strike("os_d1", stock_loaded=True, stock_qty=4), key="d1")
+        self.op(cookie, "orderStrikes.items.os_d2", _os_strike("os_d2", stock_loaded=True, stock_qty=5), key="d2")
+        st, data, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs",
+            {"source": "all", "assignee_employee_id": "e_wh", "extra_items": [{"name": "Мука", "qty": 2}]},
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("200"), data)
+        job = data["job"]
+        self.assertEqual(len(job["required_items"]), 1)
+        self.assertEqual(sorted(job["required_items"][0]["strike_ids"]), ["os_d1", "os_d2"])
+        self.assertEqual(len(job["extra_items"]), 1)
+        st2, data2, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs",
+            {"source": "all", "assignee_employee_id": "e_wh"},
+            cookie=cookie,
+        )
+        self.assertTrue(st2.startswith("400"), data2)
+        rec_v = wt_api.record_version(self.store["payload"], "orderStrikes.items.os_d1")
+        marked = _os_strike("os_d1", stock_loaded=True, stock_qty=4, recounted=True, recounted_at="2026-12-21")
+        st_man, man, *_ = self.op(cookie, "orderStrikes.items.os_d1", marked, expected_v=rec_v, key="man1")
+        self.assertTrue(st_man.startswith("409") or st_man.startswith("400"), man)
+        self.op(cookie, "orderStrikes.items.os_d3", _os_strike("os_d3", stock_loaded=True, stock_qty=6), key="d3")
+        st_c, done, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs/" + job["job_id"] + "/complete",
+            {"expected_v": job["version"], "complete_keys": None},
+            cookie=cookie,
+        )
+        self.assertTrue(st_c.startswith("200"), done)
+        rows = {r["strike_id"]: r for r in self.store["payload"]["orderStrikes"]["items"]}
+        self.assertTrue(rows["os_d1"].get("recounted"))
+        self.assertTrue(rows["os_d2"].get("recounted"))
+        self.assertFalse(rows["os_d3"].get("recounted"))
+        self.assertEqual(done["job"]["status"], "done")
+
+    def test_partial_complete_keeps_unfinished_and_cancel_releases_rest(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        self.op(cookie, "orderStrikes.items.os_p1", _os_strike("os_p1", product_name="Сахар", stock_loaded=True, stock_qty=4), key="p1")
+        self.op(cookie, "orderStrikes.items.os_p2", _os_strike("os_p2", product_name="Соль", stock_loaded=True, stock_qty=5), key="p2")
+        st, data, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs",
+            {
+                "source": "all",
+                "assignee_employee_id": "e_wh",
+                "extra_items": [{"name": "Мука", "qty": 2}],
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("200"), data)
+        job = data["job"]
+        st_p, partial, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs/" + job["job_id"] + "/complete",
+            {"expected_v": job["version"], "complete_keys": ["Сахар"]},
+            cookie=cookie,
+        )
+        self.assertTrue(st_p.startswith("200"), partial)
+        saved = partial["job"]
+        self.assertEqual(saved["status"], "partial")
+        open_req = [it["name"] for it in saved["required_items"] if not it.get("done")]
+        open_extra = [it["name"] for it in saved["extra_items"] if not it.get("done")]
+        self.assertEqual(open_req, ["Соль"])
+        self.assertEqual(open_extra, ["Мука"])
+        rows = {r["strike_id"]: r for r in self.store["payload"]["orderStrikes"]["items"]}
+        self.assertTrue(rows["os_p1"].get("recounted"))
+        self.assertFalse(rows["os_p2"].get("recounted"))
+        st_bad, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs/" + job["job_id"] + "/complete",
+            {"expected_v": job["version"], "complete_keys": None},
+            cookie=cookie,
+        )
+        self.assertTrue(st_bad.startswith("409"), st_bad)
+        st_x, cancelled, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs/" + job["job_id"] + "/cancel",
+            {"expected_v": saved["version"]},
+            cookie=cookie,
+        )
+        self.assertTrue(st_x.startswith("200"), cancelled)
+        self.assertEqual(cancelled["job"]["status"], "cancelled")
+        st_issue, again, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs",
+            {"source": "all", "assignee_employee_id": "e_wh"},
+            cookie=cookie,
+        )
+        self.assertTrue(st_issue.startswith("200"), again)
+        ids = again["job"]["required_items"][0]["strike_ids"]
+        self.assertEqual(ids, ["os_p2"])
+
+    def test_backup_restore_keeps_ledger_and_jobs(self):
+        cookie, _ = self.login("usr_os_both", "4414")
+        self.op(cookie, "orderStrikes.items.os_bk1", _os_strike("os_bk1", stock_loaded=True, stock_qty=4), key="bk1")
+        st_l, *_ = call("POST", "/api/order-strikes/ledger", self._ledger_body(), cookie=cookie)
+        self.assertTrue(st_l.startswith("200"))
+        st_j, issued, *_ = call(
+            "POST",
+            "/api/order-strikes/recount-jobs",
+            {"source": "all", "assignee_employee_id": "e_wh", "extra_items": [{"name": "Мука", "qty": 1}]},
+            cookie=cookie,
+        )
+        self.assertTrue(st_j.startswith("200"), issued)
+        admin, _ = self.login()
+        st_b, blob, *_ = call("GET", "/api/order-strikes/backup", cookie=admin)
+        self.assertTrue(st_b.startswith("200"), blob)
+        self.assertEqual(float(blob["order_strikes_ledger"]["by_key"]["Сахар"]), 9.0)
+        self.assertEqual(len(blob["order_strikes_recount_jobs"]), 1)
+        self.store["os_ledger"] = {
+            "as_of_date": "",
+            "load_id": "",
+            "by_key": {},
+            "loaded_at": "",
+            "loaded_by": "",
+            "version": 0,
+        }
+        self.store["os_jobs"] = {}
+        st_r, restored, *_ = call(
+            "POST",
+            "/api/order-strikes/restore",
+            {
+                "order_strikes_ledger": blob["order_strikes_ledger"],
+                "order_strikes_recount_jobs": blob["order_strikes_recount_jobs"],
+            },
+            cookie=admin,
+        )
+        self.assertTrue(st_r.startswith("200"), restored)
+        st_get, got, *_ = call("GET", "/api/order-strikes/ledger", cookie=admin)
+        self.assertEqual(float(got["ledger"]["by_key"]["Сахар"]), 9.0)
+        st_jobs, jobs, *_ = call("GET", "/api/order-strikes/recount-jobs", cookie=admin)
+        self.assertEqual(jobs["jobs"][0]["job_id"], issued["job"]["job_id"])
+        self.assertEqual(jobs["jobs"][0]["required_items"][0]["strike_ids"], ["os_bk1"])
+        st_state, state, *_ = call("GET", "/api/state", cookie=admin)
+        dumped = json.dumps(state.get("payload") or {}, ensure_ascii=False)
+        self.assertNotIn("order_strikes_recount_jobs", dumped)
+        self.assertNotIn("order_strikes_ledger", dumped)
+
+    def test_shop_user_cannot_read_ledger_or_jobs(self):
+        cookie, _ = self.login("usr_os_shop", "4415")
+        st_l, *_ = call("GET", "/api/order-strikes/ledger", cookie=cookie)
+        st_j, *_ = call("GET", "/api/order-strikes/recount-jobs", cookie=cookie)
+        self.assertTrue(st_l.startswith("403"), st_l)
+        self.assertTrue(st_j.startswith("403"), st_j)
+
+    def test_unauth_ledger_and_jobs_are_401_not_500(self):
+        st_l, data_l, *_ = call("GET", "/api/order-strikes/ledger")
+        st_j, data_j, *_ = call("GET", "/api/order-strikes/recount-jobs")
+        self.assertTrue(st_l.startswith("401"), st_l)
+        self.assertTrue(st_j.startswith("401"), st_j)
+        self.assertEqual(data_l.get("error"), "unauthorized")
+        self.assertEqual(data_j.get("error"), "unauthorized")
+        self.assertTrue(hasattr(wt_api, "os_aux"))
 
 
 class WtTerritoryMetricsAccessTests(unittest.TestCase):
