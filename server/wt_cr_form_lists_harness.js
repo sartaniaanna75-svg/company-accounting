@@ -3,9 +3,45 @@
  */
 "use strict";
 
+const fs = require("fs");
+const path = require("path");
+
 function assert(c, m) {
   if (!c) throw new Error(m || "assert failed");
 }
+
+const APP = fs.readFileSync(path.join(__dirname, "..", "app.html"), "utf8").replace(/\r\n/g, "\n");
+
+function extractFn(src, name) {
+  const m = new RegExp("^function " + name + "\\(", "m").exec(src);
+  if (!m) throw new Error("function not found: " + name);
+  const end = src.indexOf("\n}\n", m.index);
+  if (end < 0) throw new Error("function end not found: " + name);
+  return src.slice(m.index, end + 2);
+}
+
+const createHtml = extractFn(APP, "crCreateEditorHtml");
+assert(createHtml.indexOf('id="crSelectAll"') !== -1, "create form has select-all checkbox");
+assert(createHtml.indexOf("Выбрать все позиции") !== -1, "create form has select-all label");
+assert(createHtml.indexOf("crToggleSelectAll(this.checked)") !== -1, "select-all toggles all draft lines");
+assert((createHtml.match(/Применить к выбранным/g) || []).length === 2, "create form keeps two existing apply buttons");
+assert(createHtml.indexOf("crApplyDraftPicker()") !== -1, "picker apply button kept");
+assert(createHtml.indexOf("crApplyDraftReason()") !== -1, "reason apply button kept");
+
+const renderFn = extractFn(APP, "crRenderDraftTable");
+assert(renderFn.indexOf('onchange="crSyncSelectAll()"') !== -1, "line checkbox syncs select-all");
+assert(renderFn.indexOf("crSyncSelectAll()") !== -1, "draft render syncs select-all");
+
+const syncFn = extractFn(APP, "crSyncSelectAll");
+assert(syncFn.indexOf("indeterminate") !== -1, "partial selection sets indeterminate");
+assert(syncFn.indexOf("crLnSel") !== -1, "sync reads line checkboxes");
+
+const toggleFn = extractFn(APP, "crToggleSelectAll");
+assert(toggleFn.indexOf("line.selected = !!on") !== -1, "toggle marks or clears every line");
+assert(toggleFn.indexOf("crRenderDraftTable()") !== -1, "toggle rerenders draft");
+
+assert(extractFn(APP, "crApplyDraftPicker").indexOf("crDraftSelectedIndexes()") !== -1, "picker apply still uses selected lines");
+assert(extractFn(APP, "crApplyDraftReason").indexOf("crDraftSelectedIndexes()") !== -1, "reason apply still uses selected lines");
 
 function crFormatPlainNumber(value) {
   if (value == null || value === "") return "";

@@ -65475,17 +65475,12 @@ function ensureCustomerReturns(data) {
             if (!found.code) found.code = def.code;
             if (!found.name) found.name = def.name;
             if (found.is_active == null) found.is_active = true;
-            if (!found.default_stage_id) found.default_stage_id = def.default_stage_id || "recount";
-            if (found.send_to_recount == null) found.send_to_recount = def.send_to_recount !== false;
-            if (found.send_to_recount === false && def.default_stage_id && def.default_stage_id !== "recount"
-                && (!found.default_stage_id || found.default_stage_id === "recount")) {
-                found.default_stage_id = def.default_stage_id;
-            }
+            if (found.send_to_recount == null) found.send_to_recount = crResolveStageId(found.default_stage_id) === "recount";
         }
     });
     store.reasons.forEach(function (r) {
         if (!r) return;
-        if (r.send_to_recount == null) r.send_to_recount = crDefaultSendToRecount(r.code);
+        if (r.send_to_recount == null) r.send_to_recount = crResolveStageId(r.default_stage_id) === "recount";
     });
     CR_OUTCOME_DEFAULTS.forEach(function (def) {
         const found = store.outcomes.find(function (a) { return a && a.outcome_id === def.outcome_id; })
@@ -66082,45 +66077,45 @@ function crOutcomeName(id) {
 }
 
 function crDefaultSendToRecount(code) {
-    return !(code === "driver" || code === "driver_not_gave" || code === "driver_unload"
-        || code === "extra" || code === "sales_error");
+    const def = CR_REASON_DEFAULTS.find(function (d) { return d && d.code === code; });
+    if (!def) return true;
+    return def.send_to_recount !== false;
+}
+
+function crReasonConfiguredStage(reasonId) {
+    const r = crReasonById(reasonId);
+    if (!r) return "";
+    return crResolveStageId(r.default_stage_id) || "";
+}
+
+function crReasonRouteError(reasonId) {
+    if (!reasonId) return "Укажите причину возврата.";
+    const r = crReasonById(reasonId);
+    const name = (r && r.name) || crReasonName(reasonId) || reasonId;
+    if (!r) return "Причина «" + name + "» не найдена в справочнике. Исправьте Настройки → Причины.";
+    if (!r.default_stage_id) {
+        return "У причины «" + name + "» не задан маршрут после создания. Исправьте Настройки → Причины.";
+    }
+    if (!crResolveStageId(r.default_stage_id)) {
+        return "У причины «" + name + "» указан некорректный маршрут после создания. Исправьте Настройки → Причины.";
+    }
+    return "";
 }
 
 function crReasonSendsToRecount(reasonId) {
-    const r = crReasonById(reasonId);
-    if (r && r.send_to_recount != null) return r.send_to_recount !== false;
-    return crDefaultSendToRecount(crReasonCode(reasonId));
+    return crReasonConfiguredStage(reasonId) === "recount";
 }
 
 function crCreateStageForItem(it) {
-    if (it && it.extra_on_register) {
-        const extra = crReasonByCode("extra");
-        if (extra && extra.default_stage_id) return crResolveStageId(extra.default_stage_id) || "extra";
-        return "extra";
-    }
-    const reasonId = crItemReasonId(it);
-    const r = crReasonById(reasonId);
-    if (r && r.default_stage_id) {
-        const st = crResolveStageId(r.default_stage_id);
-        if (st) return st;
-    }
-    if (r && r.send_to_recount === false) return "hold";
-    return crResolveStageId(crDefaultStageForReason(reasonId)) || "recount";
+    return crReasonConfiguredStage(crItemReasonId(it));
 }
 
 function crDefaultStageForReason(reasonId) {
-    const r = crReasonById(reasonId);
-    if (r && r.default_stage_id) return r.default_stage_id;
-    const code = crReasonCode(reasonId);
-    if (code === "driver" || code === "driver_not_gave" || code === "driver_unload") return "driver";
-    if (code === "extra") return "extra";
-    if (code === "sales_error") return "hold";
-    if (r && r.send_to_recount === false) return "hold";
-    return "recount";
+    return crReasonConfiguredStage(reasonId);
 }
 
 function crInferLegacyStage(it) {
-    if (!it) return "recount";
+    if (!it) return "";
     if (it.process_stage) return it.process_stage;
     if (crIsExtraAdj(it)) return "extra";
     if (it.recount_result === "give") return it.given_to_client ? "closed" : "give";
@@ -66130,9 +66125,7 @@ function crInferLegacyStage(it) {
     if (it.recount_result === "driver") return "driver";
     if (crIsRecountAdj(it) && (!it.recount_result || it.recount_result === "pending")) return "recount";
     if (it.completed) return "closed";
-    const fromReason = crCreateStageForItem(it);
-    if (fromReason) return fromReason;
-    return "recount";
+    return crCreateStageForItem(it) || "";
 }
 
 function crProcessStage(it) {
@@ -68012,7 +68005,11 @@ function crAddReason() {
         return;
     }
     const store = crStore();
-    const stage = crResolveStageId((document.getElementById("crNewReasonStage") || {}).value) || "recount";
+    const stage = crResolveStageId((document.getElementById("crNewReasonStage") || {}).value);
+    if (!stage) {
+        toast("Укажите корректный маршрут после создания.", "error");
+        return;
+    }
     store.reasons.push({
         reason_id: nextPrefixedId("rsn", store.reasons.map(function (a) { return a && a.reason_id; })),
         code: "custom",
@@ -68031,7 +68028,13 @@ function crSetReasonDefaultStage(id, stage) {
     if (!crCanManageDicts()) return;
     const r = crReasonById(id);
     if (!r) return;
-    r.default_stage_id = crResolveStageId(stage) || "recount";
+    const next = crResolveStageId(stage);
+    if (!next) {
+        toast("Укажите корректный маршрут после создания.", "error");
+        renderTerritoryReturns();
+        return;
+    }
+    r.default_stage_id = next;
     r.send_to_recount = r.default_stage_id === "recount";
     saveApp();
 }
@@ -68858,6 +68861,7 @@ function crRenderDraftTable() {
     if (!host) return;
     if (!crDraftLines.length) {
         host.innerHTML = '<div class="empty-row">Вставьте товары из 1С или Excel — строки появятся здесь.</div>';
+        crSyncSelectAll();
         return;
     }
     let body = "";
@@ -68869,7 +68873,7 @@ function crRenderDraftTable() {
         body += '<div class="cr-draft-line' + (missReason ? " cr-need" : "") + '">'
             + '<div class="cr-draft-r1">'
             + '<input type="checkbox" class="cr-draft-sel" id="crLnSel' + i + '"'
-            + (line.selected ? " checked" : "") + ">"
+            + (line.selected ? " checked" : "") + ' onchange="crSyncSelectAll()">'
             + '<span class="cr-draft-num">' + (i + 1) + "</span>"
             + '<label class="cr-draft-field"><span>Товар</span>'
             + '<input class="cr-ln-name" id="crLnName' + i + '" value="' + escapeAttribute(nameVal) + '"'
@@ -68896,6 +68900,31 @@ function crRenderDraftTable() {
             + "</div>";
     });
     host.innerHTML = '<div class="cr-lines-wrap"><div class="cr-draft-list">' + body + "</div></div>";
+    crSyncSelectAll();
+}
+
+function crSyncSelectAll() {
+    const box = document.getElementById("crSelectAll");
+    if (!box) return;
+    if (!crDraftLines.length) {
+        box.checked = false;
+        box.indeterminate = false;
+        return;
+    }
+    let n = 0;
+    crDraftLines.forEach(function (line, i) {
+        const sel = document.getElementById("crLnSel" + i);
+        if (sel) line.selected = !!sel.checked;
+        if (line.selected) n += 1;
+    });
+    box.checked = n === crDraftLines.length;
+    box.indeterminate = n > 0 && n < crDraftLines.length;
+}
+
+function crToggleSelectAll(on) {
+    crCollectDraftFromDom();
+    crDraftLines.forEach(function (line) { line.selected = !!on; });
+    crRenderDraftTable();
 }
 
 function crAppendParsedRows(rows) {
@@ -69132,6 +69161,7 @@ function crCreateEditorHtml(rec, can) {
         + '<button type="button" class="btn" onclick="crAddDraftLine()">+ Добавить строку</button>'
         + "</div></div>"
         + '<div class="cr-bulk-bar">'
+        + '<label><input type="checkbox" id="crSelectAll" onchange="crToggleSelectAll(this.checked)"> Выбрать все позиции</label>'
         + '<label>Товароразборщик<select id="crBulkPicker">' + crEmpOptions("", "picker") + "</select></label>"
         + '<button type="button" class="btn btn-small" onclick="crApplyDraftPicker()">Применить к выбранным</button>'
         + '<label>Причина<select id="crBulkReason">' + crReasonOptions("") + "</select></label>"
@@ -69232,6 +69262,13 @@ function crSaveCreateBatch() {
         cashier_name: ""
     };
     header.cashier_name = header.cashier_employee_id ? crEmpName(header.cashier_employee_id) : "";
+    for (let li = 0; li < lines.length; li++) {
+        const routeErr = crReasonRouteError(String(lines[li].reason_id || ""));
+        if (routeErr) {
+            toast(routeErr, "error");
+            return;
+        }
+    }
     lines.forEach(function (line, i) {
         const it = crNormalizeItem({ return_id: crNextReturnId(null, true) });
         it.return_group_id = groupId;
@@ -69253,8 +69290,8 @@ function crSaveCreateBatch() {
         it.adjustment_id = "";
         it.recount_result = "";
         it.outcome_id = "";
-        it.extra_on_register = crReasonCode(it.reason_id) === "extra";
         it.process_stage = crCreateStageForItem(it);
+        it.extra_on_register = it.process_stage === "extra";
         it.stage_status = (it.process_stage === "closed" || it.process_stage === "hold") ? "done" : "open";
         it.comment = [headerComment, String(line.comment || "").trim()].filter(Boolean).join(" · ");
         crPushHistory(it, "created", "group:" + groupId);
@@ -69500,8 +69537,14 @@ function crSetReason(id, value) {
     it.reason_id = value || "";
     crPushHistory(it, "reason", crReasonName(value) || "не указана");
     if (!it.outcome_id && !it.recount_result) {
-        if (crReasonCode(it.reason_id) === "extra") it.extra_on_register = true;
+        const routeErr = crReasonRouteError(it.reason_id);
+        if (routeErr) {
+            toast(routeErr, "error");
+            crPersistAfterLocalEdit();
+            return;
+        }
         const next = crCreateStageForItem(it);
+        if (next === "extra") it.extra_on_register = true;
         if (next && next !== crProcessStage(it)) {
             const prev = crProcessStage(it);
             it.process_stage = next;
@@ -69852,21 +69895,23 @@ function verifyCrSignedFinance() {
     crUi.dateFrom = savedFrom;
     crUi.dateTo = savedTo;
     crUi.author = savedAuthor;
-    if (crDefaultSendToRecount("refuse") !== true || crCreateStageForItem({ reason_id: "rsn_refuse" }) !== "recount") {
-        console.warn("Обычная причина должна идти на пересчёт");
-    }
-    if (crDefaultSendToRecount("driver") !== false || crDefaultSendToRecount("sales_error") !== false
-        || crDefaultSendToRecount("extra") !== false) {
-        console.warn("Водитель / ошибка торгового / лишний товар не должны идти на пересчёт");
-    }
-    if (crCreateStageForItem({ reason_id: "rsn_driver" }) !== "driver") {
-        console.warn("Причина Водитель должна давать этап driver");
-    }
-    if (crCreateStageForItem({ reason_id: "rsn_sales_error" }) !== "hold") {
-        console.warn("Ошибка торгового не должна попадать на пересчёт");
-    }
-    if (crCreateStageForItem({ reason_id: "rsn_extra", extra_on_register: true }) !== "extra") {
-        console.warn("Лишний товар должен идти в extra");
+    ((crStore().reasons) || []).forEach(function (r) {
+        if (!r || !r.reason_id || r.is_active === false) return;
+        const routeErr = crReasonRouteError(r.reason_id);
+        if (routeErr) {
+            console.warn(routeErr);
+            return;
+        }
+        const expected = crResolveStageId(r.default_stage_id);
+        if (crCreateStageForItem({ reason_id: r.reason_id }) !== expected) {
+            console.warn("Автомаршрут причины «" + (r.name || r.reason_id) + "» должен совпадать с настройкой «Маршрут после создания»");
+        }
+        if (expected === "extra" && crCreateStageForItem({ reason_id: r.reason_id, extra_on_register: false }) !== "extra") {
+            console.warn("Признак лишнего товара должен следовать маршруту extra, а не коду причины");
+        }
+    });
+    if (crCreateStageForItem({ reason_id: "rsn_extra", extra_on_register: true }) !== crReasonConfiguredStage("rsn_extra")) {
+        console.warn("Существующий признак лишнего товара не должен подменять настроенный маршрут причины");
     }
     const routed = { return_id: "ret_route_test", process_stage: "video", charged_to_driver: false, found_at_client: false };
     if (!crMoveToStage(routed, "driver") || routed.process_stage !== "driver") {
