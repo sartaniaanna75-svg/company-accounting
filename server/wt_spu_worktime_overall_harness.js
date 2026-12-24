@@ -56,14 +56,14 @@ function spuWorktimeCollectMetricSeries(root, metricId, days, deptCode) {
 }
 
 function finishOverall(local, root, mid, days, projDept) {
-  if (local && local.present) return local;
+  if (!root) return { present: false, series: [], mode: "spu_unavailable" };
   let proj = spuWorktimeCollectMetricSeries(root, mid, days, projDept);
   if (proj.present) return proj;
   if (projDept && projDept !== "shop") {
     proj = spuWorktimeCollectMetricSeries(root, mid, days, "shop");
     if (proj.present) return proj;
   }
-  return local;
+  return proj;
 }
 
 const week = [
@@ -125,11 +125,36 @@ function headcountWithFallback(hasLocalWorkspace, deptCode, weekEnd, projRoot) {
   assert(o.present && aggregateSum(o.series) === 1500, "A: sales 1000+500");
 }
 
-// B: local present wins over projection
+// B: projection wins over partial local
 {
   const local = { present: true, series: [1, 2], mode: "cashiers_shop" };
   const o = finishOverall(local, root, "metric_sales", week, "shop");
-  assert(o.mode === "cashiers_shop" && aggregateSum(o.series) === 3, "B: local wins");
+  assert(o.mode === "spu_projection" && aggregateSum(o.series) === 1500, "B: projection wins");
+}
+
+// B2: no projection → unavailable, not partial local
+{
+  const local = { present: true, series: [1, 2], mode: "cashiers_shop" };
+  const o = finishOverall(local, null, "metric_sales", week, "shop");
+  assert(o.mode === "spu_unavailable" && !o.present, "B2: missing projection");
+}
+
+// B3: group_total values include foreign home facts without employee ids
+{
+  const groupRoot = {
+    groupTotalValues: {
+      "metric_custom_037_tq74r|cashiers": {
+        "2026-11-12": [12, 5, 3],
+        "2026-11-13": [8]
+      }
+    }
+  };
+  const map = groupRoot.groupTotalValues["metric_custom_037_tq74r|cashiers"];
+  let sum = 0;
+  week.forEach(function (d) {
+    (map[d.iso] || []).forEach(function (n) { sum += n; });
+  });
+  assert(sum === 28, "B3: group values 12+5+3+8");
 }
 
 // C: territory dept metric
@@ -156,7 +181,7 @@ function headcountWithFallback(hasLocalWorkspace, deptCode, weekEnd, projRoot) {
   assert(headcountWithFallback(false, "shop", "2026-11-18", root) === 2, "F: shop FTE");
   assert(headcountWithFallback(false, "drivers", "2026-11-18", root) === 1, "F: drivers FTE");
   assert(headcountWithFallback(false, "", "2026-11-18", root) === 4, "F: co FTE");
-  assert(headcountWithFallback(true, "shop", "2026-11-18", root) === null, "F: local path unchanged");
+  assert(headcountWithFallback(true, "shop", "2026-11-18", root) === null, "F: local path unused in harness");
 }
 
 console.log("wt_spu_worktime_overall_harness: OK");

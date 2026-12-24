@@ -1355,7 +1355,17 @@
         .metrics-table.metrics-managers-table col.metrics-col-recount-total { width: 58px; }
         .metrics-table.metrics-managers-table col.metrics-col-recount-resp { width: 108px; }
         .metrics-table.metrics-managers-table col.metrics-col-inv-money { width: 70px; }
+        .metrics-table.metrics-managers-table col.metrics-col-inv-comment { width: 36px; }
         .metrics-table.metrics-managers-table col.metrics-col-writeoff-month { width: 86px; }
+        .wh-inv-cmt-btn {
+            box-sizing: border-box; width: 26px; height: 24px; margin: 0; padding: 0;
+            border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #94a3b8;
+            font-size: 13px; line-height: 22px; cursor: pointer;
+        }
+        .wh-inv-cmt-btn.is-filled { background: #dbeafe; border-color: #3b82f6; color: #1d4ed8; }
+        .wh-inv-cmt-text { white-space: pre-wrap; word-break: break-word; margin: 8px 0 0; }
+        #whInvCommentModal, #whInvCommentsPeriodModal { width: min(560px, calc(100vw - 24px)); max-height: 85vh; overflow: auto; }
+        #whInvCommentText { width: 100%; min-height: 140px; box-sizing: border-box; }
         .metrics-table.metrics-managers-table td.metrics-writeoff-month-cell {
             vertical-align: middle;
             background: #f8fafc;
@@ -5366,6 +5376,7 @@
                             <div class="note" id="metricsMonthNote"></div>
                         </div>
                         <div class="toolbar">
+                            <button type="button" class="btn btn-small" id="whInvCommentsPeriodBtn" style="display:none" onclick="openWhInvCommentsPeriod()">Комментарии за период</button>
                             <div class="metrics-tabs metrics-fill-tabs" id="metricsFillTabs"></div>
                         </div>
                     </div>
@@ -6558,6 +6569,12 @@
 </div>
 <div id="osModalBack" class="rev-modal-back" onclick="if (event.target === this) osCloseModal()">
     <div class="rev-modal cr-modal" id="osModal" role="dialog" aria-modal="true"></div>
+</div>
+<div id="whInvCommentModalBack" class="rev-modal-back" onclick="if (event.target === this) closeWhInvCommentModal()">
+    <div class="rev-modal" id="whInvCommentModal" role="dialog" aria-modal="true"></div>
+</div>
+<div id="whInvCommentsPeriodModalBack" class="rev-modal-back" onclick="if (event.target === this) closeWhInvCommentsPeriod()">
+    <div class="rev-modal" id="whInvCommentsPeriodModal" role="dialog" aria-modal="true"></div>
 </div>
 <div id="shopKpiPrintSheet" class="kpi-print-sheet" aria-hidden="true"></div>
 
@@ -12274,7 +12291,7 @@ function staffEmployeeCardForPut(emp, allowSalary) {
    Настройки прав (workAccess/extraAccess) — отдельно. store_id/storeMeta/substitutionPayDefaults не передаём. */
 const STAFF_METRIC_CATEGORY_STORE_KEYS = ["cashiers", "pickers", "managers"];
 const STAFF_METRIC_INPUT_KEYS = [
-    "facts", "channelValues", "store", "channels", "recountResponsible", "inventoryResults", "dayRoles", "entries"
+    "facts", "channelValues", "store", "channels", "recountResponsible", "inventoryResults", "inventoryComments", "dayRoles", "entries"
 ].concat(STAFF_METRIC_CATEGORY_STORE_KEYS);
 const STAFF_METRIC_SETUP_KEYS = ["workAccess", "extraAccess"];
 const STAFF_FINANCE_DATA_KEYS = [
@@ -22065,6 +22082,9 @@ function ensureDeptMetrics(deptCode) {
         if (!root.inventoryResults || typeof root.inventoryResults !== "object") {
             root.inventoryResults = {};
         }
+        if (!root.inventoryComments || typeof root.inventoryComments !== "object") {
+            root.inventoryComments = {};
+        }
     }
     if (wtBusy.deptMetrics[deptCode]) return root;
     wtBusy.deptMetrics[deptCode] = true;
@@ -28323,6 +28343,7 @@ function renderShopMetrics() {
         wtPerfMark("ui.renderShopMetrics", tRender, { skipped: "no-section" });
         return;
     }
+    syncWhInvCommentsPeriodBtn("", "");
     if (!workspace() || workspace().code !== "shop") {
         wtPerfMark("ui.renderShopMetrics", tRender, { skipped: "not-shop" });
         return;
@@ -40675,6 +40696,216 @@ function deptInventoryResultHtml(deptCode, day) {
         + (has ? formatShopSignedMoney(n, false) : "—") + "</span>";
 }
 
+let whInvCommentUi = { month: "", day: 0, original: "" };
+
+function canViewWarehouseInventoryComments() {
+    if (isAppAdmin()) return true;
+    return userHasPerm("metricsInput", "view") || userHasPerm("metrics", "view") || userHasPerm("metricsSetup", "view");
+}
+
+function deptInventoryCommentRoot(create) {
+    const root = ensureDeptMetrics("warehouse");
+    if (!root.inventoryComments || typeof root.inventoryComments !== "object") {
+        if (!create) return null;
+        root.inventoryComments = {};
+    }
+    return root.inventoryComments;
+}
+
+function getDeptInventoryComment(month, day) {
+    const store = deptInventoryCommentRoot(false);
+    const rec = store && store[month] && store[month][String(day)];
+    if (!rec || typeof rec !== "object") {
+        return { text: "", updated_at: "", updated_by_user_id: "" };
+    }
+    return {
+        text: String(rec.text || ""),
+        updated_at: rec.updated_at || "",
+        updated_by_user_id: rec.updated_by_user_id || ""
+    };
+}
+
+function deptInventoryCommentFilled(month, day) {
+    return !!String(getDeptInventoryComment(month, day).text || "").trim();
+}
+
+function whInvCommentAuthorName(userId) {
+    const id = String(userId || "");
+    if (!id) return "—";
+    const u = ((appData && appData.users) || []).find(function (x) { return x && String(x.user_id || "") === id; });
+    if (u && (u.display_name || u.name)) return u.display_name || u.name;
+    return id;
+}
+
+function whInvCommentWhen(iso) {
+    const s = String(iso || "");
+    if (!s) return "—";
+    return s.replace("T", " ").slice(0, 16);
+}
+
+function deptInventoryDayIso(month, day) {
+    const d = Number(day);
+    return String(month || "") + "-" + (d < 10 ? "0" : "") + d;
+}
+
+function deptInventoryCommentBtnHtml(deptCode, day) {
+    if (deptCode !== "warehouse" || !canViewWarehouseInventoryComments()) return "—";
+    const filled = deptInventoryCommentFilled(selectedMonth, day);
+    return "<button type=\"button\" class=\"wh-inv-cmt-btn" + (filled ? " is-filled" : "")
+        + "\" title=\"" + (filled ? "Комментарий заполнен" : "Комментарий пуст")
+        + "\" onclick=\"openWhInvCommentModal(" + day + ")\">&#128172;</button>";
+}
+
+function whInvCommentMoneyLine(month, day) {
+    const has = deptInventoryDayHasValues("warehouse", day, month);
+    const rec = getDeptInventoryDay("warehouse", day, month);
+    const posting = deptInventoryAmountFilled("warehouse", day, "posting", month)
+        ? ("+" + Math.round(Number(rec.posting || 0)).toLocaleString("ru-RU")) : "—";
+    const writeoff = deptInventoryAmountFilled("warehouse", day, "writeoff", month)
+        ? ("−" + Math.round(Number(rec.writeoff || 0)).toLocaleString("ru-RU")) : "—";
+    const result = has ? formatShopSignedMoney(rec.result, false) : "—";
+    return "Оприходование: " + posting + " · Списание: " + writeoff + " · Итог: " + result;
+}
+
+function openWhInvCommentModal(day) {
+    if (!canViewWarehouseInventoryComments()) return;
+    const month = selectedMonth;
+    const rec = getDeptInventoryComment(month, day);
+    const canEdit = canSaveDeptRecountResponsible("warehouse");
+    whInvCommentUi = { month: month, day: Number(day), original: rec.text };
+    const modal = document.getElementById("whInvCommentModal");
+    const back = document.getElementById("whInvCommentModalBack");
+    if (!modal || !back) return;
+    modal.innerHTML = "<h3 style=\"margin:0 0 8px\">Комментарий к инвентаризации</h3>"
+        + '<div class="note">Дата: ' + escapeHtml(deptInventoryDayIso(month, day)) + "</div>"
+        + '<div class="note">' + escapeHtml(whInvCommentMoneyLine(month, day)) + "</div>"
+        + '<div class="note">Автор: ' + escapeHtml(whInvCommentAuthorName(rec.updated_by_user_id))
+        + " · Изменено: " + escapeHtml(whInvCommentWhen(rec.updated_at)) + "</div>"
+        + '<textarea id="whInvCommentText"' + (canEdit ? "" : " readonly") + ">"
+        + escapeHtml(rec.text) + "</textarea>"
+        + '<div class="toolbar" style="margin-top:10px;justify-content:flex-end">'
+        + '<button type="button" class="btn" onclick="closeWhInvCommentModal()">Закрыть</button>'
+        + (canEdit ? '<button type="button" class="btn btn-primary" onclick="saveWhInvComment()">Сохранить</button>' : "")
+        + "</div>";
+    back.classList.add("show");
+}
+
+function whInvCommentCurrentText() {
+    const el = document.getElementById("whInvCommentText");
+    return el ? String(el.value || "") : String(whInvCommentUi.original || "");
+}
+
+function closeWhInvCommentModal() {
+    const back = document.getElementById("whInvCommentModalBack");
+    if (back && back.classList.contains("show") && canSaveDeptRecountResponsible("warehouse")
+        && whInvCommentCurrentText() !== String(whInvCommentUi.original || "")) {
+        if (!confirm("Есть несохранённые изменения. Закрыть без сохранения?")) return;
+    }
+    if (back) back.classList.remove("show");
+}
+
+function saveWhInvComment() {
+    if (!canSaveDeptRecountResponsible("warehouse")) {
+        toast("Нет права сохранять комментарий инвентаризации склада. Нужны право заполнения метрик (metricsInput) и доступ к подразделению «Склад».", "error");
+        return;
+    }
+    const month = whInvCommentUi.month || selectedMonth;
+    const day = Number(whInvCommentUi.day);
+    if (!month || !day) return;
+    const text = whInvCommentCurrentText().replace(/^\s+|\s+$/g, "");
+    const store = deptInventoryCommentRoot(true);
+    if (!store[month] || typeof store[month] !== "object") store[month] = {};
+    const dayKey = String(day);
+    if (!text) {
+        delete store[month][dayKey];
+        if (!Object.keys(store[month]).length) delete store[month];
+    } else {
+        store[month][dayKey] = {
+            text: text,
+            updated_at: new Date().toISOString(),
+            updated_by_user_id: shopMetricsActorUserId()
+        };
+    }
+    const live = store[month] && store[month][dayKey] ? store[month][dayKey] : null;
+    const saving = wtPersistExplicitOps([{
+        path: "deptMetrics.warehouse.inventoryComments." + month + "." + dayKey,
+        value: live ? (typeof wtCloneJson === "function" ? wtCloneJson(live) : live) : null
+    }], {
+        paint: function () { refreshDeptWorkUi(); },
+        okToast: "Комментарий сохранён.",
+        errorToast: "Комментарий не записан на сервер. Текст на экране — повторите сохранение."
+    });
+    Promise.resolve(saving).then(function (ok) {
+        if (typeof wtSaveOutcomeOk === "function" ? wtSaveOutcomeOk(ok) : ok === true) {
+            whInvCommentUi.original = text;
+            const back = document.getElementById("whInvCommentModalBack");
+            if (back) back.classList.remove("show");
+        }
+    });
+}
+
+function syncWhInvCommentsPeriodBtn(dept, tab) {
+    const btn = document.getElementById("whInvCommentsPeriodBtn");
+    if (!btn) return;
+    const show = dept === "warehouse" && tab === "managers" && canViewWarehouseInventoryComments();
+    btn.style.display = show ? "" : "none";
+}
+
+function openWhInvCommentsPeriod() {
+    if (!canViewWarehouseInventoryComments()) return;
+    const week = (typeof mgmtSpuReportingWeek === "function")
+        ? mgmtSpuReportingWeek(typeof todayIsoDate === "function" ? todayIsoDate() : "")
+        : null;
+    const from = (week && week.start_date) || todayIsoDate();
+    const to = (week && week.end_date) || todayIsoDate();
+    const modal = document.getElementById("whInvCommentsPeriodModal");
+    const back = document.getElementById("whInvCommentsPeriodModalBack");
+    if (!modal || !back) return;
+    modal.innerHTML = "<h3 style=\"margin:0 0 8px\">Комментарии за период</h3>"
+        + '<div class="note">Отчётная неделя: четверг — среда. Можно выбрать любые даты начала и окончания.</div>'
+        + '<div class="toolbar" style="margin:8px 0">'
+        + '<label>С <input type="date" id="whInvCmtFrom" value="' + escapeAttribute(from) + '"></label>'
+        + '<label>По <input type="date" id="whInvCmtTo" value="' + escapeAttribute(to) + '"></label>'
+        + '<button type="button" class="btn btn-small" onclick="renderWhInvCommentsPeriod()">Показать</button>'
+        + "</div>"
+        + '<div id="whInvCommentsPeriodList"></div>'
+        + '<div class="toolbar" style="margin-top:10px;justify-content:flex-end">'
+        + '<button type="button" class="btn" onclick="closeWhInvCommentsPeriod()">Закрыть</button>'
+        + "</div>";
+    back.classList.add("show");
+    renderWhInvCommentsPeriod();
+}
+
+function renderWhInvCommentsPeriod() {
+    const host = document.getElementById("whInvCommentsPeriodList");
+    if (!host) return;
+    const from = String((document.getElementById("whInvCmtFrom") || {}).value || "");
+    const to = String((document.getElementById("whInvCmtTo") || {}).value || "");
+    if (!from || !to || from > to) {
+        host.innerHTML = '<div class="note">Укажите корректный период.</div>';
+        return;
+    }
+    const days = (typeof mgmtDaysBetweenIso === "function") ? mgmtDaysBetweenIso(from, to) : [];
+    let html = "";
+    days.forEach(function (item) {
+        const rec = getDeptInventoryComment(item.month, item.day);
+        if (!String(rec.text || "").trim()) return;
+        html += '<div class="card" style="padding:8px;margin:8px 0">'
+            + "<strong>" + escapeHtml(item.iso) + "</strong>"
+            + '<div class="note">' + escapeHtml(whInvCommentMoneyLine(item.month, item.day)) + "</div>"
+            + '<div class="note">Автор: ' + escapeHtml(whInvCommentAuthorName(rec.updated_by_user_id))
+            + " · Изменено: " + escapeHtml(whInvCommentWhen(rec.updated_at)) + "</div>"
+            + '<div class="wh-inv-cmt-text">' + escapeHtml(rec.text) + "</div>"
+            + "</div>";
+    });
+    host.innerHTML = html || '<div class="note">За выбранный период заполненных комментариев нет.</div>';
+}
+
+function closeWhInvCommentsPeriod() {
+    const back = document.getElementById("whInvCommentsPeriodModalBack");
+    if (back) back.classList.remove("show");
+}
+
 function deptInventoryMoneyInputHtml(deptCode, day, field, sign) {
     const filled = deptInventoryAmountFilled(deptCode, day, field);
     const rec = getDeptInventoryDay(deptCode, day);
@@ -40767,7 +40998,8 @@ function deptManagerRecountServiceFields(deptCode, tabId) {
         { key: "_recountResponsible", label: "Ответственный за пересчёт", type: "select", service: "recountResponsible" },
         { key: "_invPosting", label: "Оприходование", type: "money", service: "invPosting" },
         { key: "_invWriteoff", label: "Списание", type: "money", service: "invWriteoff" },
-        { key: "_invResult", label: "Итог инвентаризации", type: "computed", service: "invResult" }
+        { key: "_invResult", label: "Итог инвентаризации", type: "computed", service: "invResult" },
+        { key: "_invComment", label: "Комментарий", type: "computed", service: "invComment" }
     ];
 }
 
@@ -41624,6 +41856,7 @@ function fillDeptWorkTable(dept, tab, ids, options) {
     }
     const fieldsAll = options.fields || deptMetricFields(dept, tab);
     const prepared = prepareWorkMetricsView(fieldsAll, table, ids.fillTabs || "metricsFillTabs", dept, options.fillViewTab || tab);
+    syncWhInvCommentsPeriodBtn(dept, tab);
     const fields = prepared.fields;
     const employees = [];
     const seen = {};
@@ -41652,7 +41885,8 @@ function fillDeptWorkTable(dept, tab, ids, options) {
             if (field.service) {
                 const svcWide = field.service === "invPosting" || field.service === "invWriteoff";
                 colHtml += '<col class="metrics-col-emp metrics-col-g-' + (fi % 4)
-                    + (svcWide ? " metrics-col-money" : "") + '">';
+                    + (svcWide ? " metrics-col-money" : "")
+                    + (field.service === "invComment" ? " metrics-col-inv-comment" : "") + '">';
                 return;
             }
             const wide = field.type === "money" || field.type === "vehicle" || field.fill_type === "vehicle";
@@ -41757,6 +41991,8 @@ function fillDeptWorkTable(dept, tab, ids, options) {
                     svcCls = "metrics-money-col";
                 } else if (group.field.service === "invResult") {
                     svcCls = "metrics-recount-total";
+                } else if (group.field.service === "invComment") {
+                    svcCls = "metrics-col-inv-comment";
                 }
                 headHtml += '<th class="metrics-group-head ' + shopMetricGroupClass(group.fi)
                     + (group.fi ? " metrics-group-start" : "") + " " + svcCls + '" rowspan="' + dateSpan + '" title="'
@@ -41853,6 +42089,11 @@ function fillDeptWorkTable(dept, tab, ids, options) {
                     + ' metrics-group-start">' + deptInventoryResultHtml(dept, day) + "</td>";
                 return;
             }
+            if (field.service === "invComment") {
+                html += '<td class="metrics-emp-col ' + shopMetricGroupClass(fi)
+                    + ' metrics-group-start">' + deptInventoryCommentBtnHtml(dept, day) + "</td>";
+                return;
+            }
             const wide = field.type === "money" || field.type === "vehicle" || field.fill_type === "vehicle";
             const people = peopleOf(field.metricId);
             const showSalesActor = salesActorsCtx && field.metricId && isSalesOptCoverMetric(field.metricId);
@@ -41912,6 +42153,10 @@ function fillDeptWorkTable(dept, tab, ids, options) {
         if (field.service === "recountResponsible") {
             html += '<td class="metrics-emp-col metrics-recount-resp ' + shopMetricGroupClass(fi)
                 + ' metrics-group-start">—</td>';
+            return;
+        }
+        if (field.service === "invComment") {
+            html += '<td class="metrics-emp-col ' + shopMetricGroupClass(fi) + ' metrics-group-start">—</td>';
             return;
         }
         if (field.service === "invPosting" || field.service === "invWriteoff" || field.service === "invResult") {
@@ -48856,8 +49101,11 @@ function mgmtReadFromSources(it, stack) {
         && String(use[0].source_timesheet_agg || "") === "headcount") {
         return mgmtReadSourceFact(use[0], it, stack);
     }
-    const facts = use.map(function (s) {
-        const read = mgmtReadSourceFact(s, it, stack);
+    const reads = use.map(function (s) { return mgmtReadSourceFact(s, it, stack); });
+    for (let i = 0; i < reads.length; i++) {
+        if (reads[i] && reads[i].status === "spu_unavailable") return reads[i];
+    }
+    const facts = reads.map(function (read) {
         return read && read.value != null && read.value !== "" && Number.isFinite(Number(read.value)) ? Number(read.value) : null;
     });
     const value = mgmtAggregateNumbers(facts, cfg.aggregation_type || "sum");
@@ -55422,6 +55670,7 @@ function mgmtSourceLabel(type) {
 function mgmtFormatValue(it, value, status) {
     if (status === "one_c") return "Источник 1С не подключен";
     if (status === "unfrozen") return "не зафиксировано";
+    if (status === "spu_unavailable") return "Ошибка загрузки данных СПУ";
     if (status === "error") return "ошибка периода";
     if (value == null || value === "") return "—";
     const n = Number(value);
@@ -55701,15 +55950,16 @@ function mgmtTimesheetHeadcountEquivalentLive(deptCode, days) {
     const weekEndIso = list.length && list[list.length - 1].iso
         ? String(list[list.length - 1].iso).slice(0, 10)
         : "";
-    let missing = 0;
-    codes.forEach(function (code) {
-        if (typeof findWorkspaceByCode !== "function" || !findWorkspaceByCode(code)) missing += 1;
-    });
-    if (missing > 0 && typeof spuWorktimeHeadcountFte === "function" && weekEndIso) {
+    /* СПУ: полный FTE только из GET-проекции, без частичного локального состава. */
+    if (typeof spuWorktimeProjectionRoot === "function" && spuWorktimeProjectionRoot()) {
         const scopeKey = mgmtSpuHeadcountScopeKey(deptCode);
-        const proj = spuWorktimeHeadcountFte(scopeKey, weekEndIso);
+        const proj = typeof spuWorktimeHeadcountFte === "function"
+            ? spuWorktimeHeadcountFte(scopeKey, weekEndIso)
+            : null;
         if (proj != null && Number.isFinite(Number(proj))) return Number(proj);
+        return null;
     }
+    if (typeof wtServerMode !== "undefined" && wtServerMode) return null;
     const seen = {};
     let sum = 0;
     codes.forEach(function (code) {
@@ -55798,32 +56048,9 @@ function mgmtTimesheetFact(deptCode, agg, days) {
     let vacation = 0;
     let weekend = 0;
     let personal = 0;
-    let localAny = false;
-    codes.forEach(function (code) {
-        const w = findWorkspaceByCode(code);
-        if (!w) return;
-        const seen = {};
-        ((w.employees || [])).forEach(function (e) {
-            if (!e || !e.id || seen[e.id] || e.id === SHOP_SELF_CHECKOUT_ID) return;
-            seen[e.id] = true;
-            days.forEach(function (d) {
-                const rec = peekTimesheetDay(w, e.id, d.day, d.month);
-                const st = rec.status || "";
-                if (st === "Я" || st === "О") {
-                    ya += 1;
-                    hours += Number(rec.hours || 0);
-                    if (st === "О") late += 1;
-                    localAny = true;
-                }
-                if (st === "П") { skip += 1; localAny = true; }
-                if (st === "Б") { sick += 1; localAny = true; }
-                if (st === "ОТ") { vacation += 1; localAny = true; }
-                if (st === "В") { weekend += 1; localAny = true; }
-                if (st === "Л") { personal += 1; localAny = true; }
-            });
-        });
-    });
-    if (!localAny && typeof spuWorktimeTimesheetDayAgg === "function") {
+    /* СПУ: табельные итоги только из полной GET-проекции. */
+    if (typeof spuWorktimeProjectionRoot === "function" && spuWorktimeProjectionRoot()
+        && typeof spuWorktimeTimesheetDayAgg === "function") {
         codes.forEach(function (code) {
             (days || []).forEach(function (d) {
                 const iso = typeof spuWorktimeDayIso === "function" ? spuWorktimeDayIso(d) : "";
@@ -55839,6 +56066,32 @@ function mgmtTimesheetFact(deptCode, agg, days) {
                 personal += Number(cell.personal || 0);
             });
         });
+    } else if (typeof wtServerMode !== "undefined" && wtServerMode) {
+        return null;
+    } else {
+    codes.forEach(function (code) {
+        const w = findWorkspaceByCode(code);
+        if (!w) return;
+        const seen = {};
+        ((w.employees || [])).forEach(function (e) {
+            if (!e || !e.id || seen[e.id] || e.id === SHOP_SELF_CHECKOUT_ID) return;
+            seen[e.id] = true;
+            days.forEach(function (d) {
+                const rec = peekTimesheetDay(w, e.id, d.day, d.month);
+                const st = rec.status || "";
+                if (st === "Я" || st === "О") {
+                    ya += 1;
+                    hours += Number(rec.hours || 0);
+                    if (st === "О") late += 1;
+                }
+                if (st === "П") { skip += 1; }
+                if (st === "Б") { sick += 1; }
+                if (st === "ОТ") { vacation += 1; }
+                if (st === "В") { weekend += 1; }
+                if (st === "Л") { personal += 1; }
+            });
+        });
+    });
     }
     if (agg === "hours") return hours;
     if (agg === "ya") return ya;
@@ -55863,13 +56116,25 @@ function mgmtStaffDirectoryFact(deptCode, asOfIso) {
         : (deptCode
             ? [String(deptCode)]
             : ((typeof DEPT_DEFAULTS !== "undefined" ? DEPT_DEFAULTS : []).map(function (d) { return d.code; })));
+    /* СПУ: численность только из полной GET-проекции. */
+    if (typeof spuWorktimeProjectionRoot === "function" && spuWorktimeProjectionRoot()
+        && typeof spuWorktimeStaffDirectoryCount === "function") {
+        let n = 0;
+        let any = false;
+        codes.forEach(function (code) {
+            const pn = spuWorktimeStaffDirectoryCount(code, asOfIso);
+            if (pn == null) return;
+            any = true;
+            n += Number(pn);
+        });
+        return any ? n : 0;
+    }
+    if (typeof wtServerMode !== "undefined" && wtServerMode) return null;
     const seen = {};
     let n = 0;
-    let localCodes = 0;
     codes.forEach(function (code) {
         const w = typeof findWorkspaceByCode === "function" ? findWorkspaceByCode(code) : null;
         if (!w) return;
-        localCodes += 1;
         (w.employees || []).forEach(function (e) {
             if (!e || !e.id || seen[e.id]) return;
             if (!employeeCountsInStaffDirectoryOnDate(e, asOfIso)) return;
@@ -55877,16 +56142,6 @@ function mgmtStaffDirectoryFact(deptCode, asOfIso) {
             n += 1;
         });
     });
-    if (localCodes >= codes.length) return n;
-    /* Недостающие подразделения (срезанный GET) — численность из проекции на asOf. */
-    if (typeof spuWorktimeStaffDirectoryCount === "function") {
-        codes.forEach(function (code) {
-            if (typeof findWorkspaceByCode === "function" && findWorkspaceByCode(code)) return;
-            const pn = spuWorktimeStaffDirectoryCount(code, asOfIso);
-            if (pn == null) return;
-            n += Number(pn);
-        });
-    }
     return n;
 }
 
@@ -55938,6 +56193,9 @@ function mgmtReadStaffDirectoryValue(it, deptCode) {
         return { value: null, status: "unfrozen" };
     }
     const live = mgmtStaffDirectoryFact(deptCode, asOf);
+    if (live == null && typeof wtServerMode !== "undefined" && wtServerMode) {
+        return spuUnavailableRead();
+    }
     return { value: live, status: "auto" };
 }
 
@@ -56326,6 +56584,66 @@ function spuWorktimeProjectionRoot() {
         : null;
 }
 
+function spuCompanyReadModelReady() {
+    if (typeof wtServerMode !== "undefined" && !wtServerMode) return true;
+    return !!spuWorktimeProjectionRoot();
+}
+
+function spuUnavailableRead() {
+    return { value: null, status: "spu_unavailable", message: "Ошибка загрузки данных СПУ" };
+}
+
+function spuSalesPlanProjectionRoot() {
+    return (appData && appData.spuSalesPlanByMonth
+        && typeof appData.spuSalesPlanByMonth === "object")
+        ? appData.spuSalesPlanByMonth
+        : null;
+}
+
+function spuCollectProjectionValues(map, days) {
+    const series = [];
+    if (!map || typeof map !== "object") return series;
+    (days || []).forEach(function (d) {
+        const iso = typeof spuWorktimeDayIso === "function" ? spuWorktimeDayIso(d) : "";
+        if (!iso || !Object.prototype.hasOwnProperty.call(map, iso)) return;
+        const cell = map[iso];
+        if (Array.isArray(cell)) {
+            cell.forEach(function (v) {
+                const n = Number(v);
+                if (Number.isFinite(n)) series.push(n);
+            });
+            return;
+        }
+        const n = Number(cell);
+        if (Number.isFinite(n)) series.push(n);
+    });
+    return series;
+}
+
+function spuProjectionMetricValues(metricId, deptCode) {
+    const root = spuWorktimeProjectionRoot();
+    const mid = typeof canonicalMetricId === "function" ? canonicalMetricId(metricId) : String(metricId || "");
+    if (!root || !mid) return null;
+    const dept = String(deptCode || "").trim();
+    if (dept && dept !== "shop") {
+        const branch = root.deptMetricValues && root.deptMetricValues[dept];
+        if (branch && branch[mid]) return branch[mid];
+        const sumBranch = root.deptMetrics && root.deptMetrics[dept];
+        if (sumBranch && sumBranch[mid]) return sumBranch[mid];
+    }
+    if (root.metricValues && root.metricValues[mid]) return root.metricValues[mid];
+    if (root.metrics && root.metrics[mid]) return root.metrics[mid];
+    return null;
+}
+
+function spuProjectionGroupValues(metricId, workTabId) {
+    const root = spuWorktimeProjectionRoot();
+    const mid = typeof canonicalMetricId === "function" ? canonicalMetricId(metricId) : String(metricId || "");
+    const tab = String(workTabId || "");
+    if (!root || !mid || !tab || !root.groupTotalValues) return null;
+    return root.groupTotalValues[mid + "|" + tab] || null;
+}
+
 function spuWorktimeDayIso(d) {
     if (!d) return "";
     if (d.iso) return String(d.iso).slice(0, 10);
@@ -56451,14 +56769,21 @@ function mgmtCollectMetricOverallSeries(metricId, subId, days) {
     const projDept = (item && typeof metricDepartmentId === "function")
         ? String(metricDepartmentId(item) || "")
         : "";
-    /* Локальный store пуст (чужой dept срезан на GET) → дневные итоги из spuWorktimeOverallByDay. */
+    /* СПУ: только полная GET-проекция. Частичный локальный ряд не используем. */
     const finishOverall = function (result) {
-        if (result && result.present) return result;
-        let proj = spuWorktimeCollectMetricSeries(mid, days, projDept);
-        if (proj.present) return proj;
-        if (projDept && projDept !== "shop") {
-            proj = spuWorktimeCollectMetricSeries(mid, days, "shop");
+        if (typeof spuCompanyReadModelReady === "function" && !spuCompanyReadModelReady()) {
+            out.mode = "spu_unavailable";
+            out.present = false;
+            return out;
+        }
+        if (spuWorktimeProjectionRoot()) {
+            let proj = spuWorktimeCollectMetricSeries(mid, days, projDept);
             if (proj.present) return proj;
+            if (projDept && projDept !== "shop") {
+                proj = spuWorktimeCollectMetricSeries(mid, days, "shop");
+                if (proj.present) return proj;
+            }
+            return proj;
         }
         return result || out;
     };
@@ -56573,8 +56898,59 @@ function mgmtCollectMetricOverallSeries(metricId, subId, days) {
     const people = mgmtMetricOverallPeople(item, monthList);
     if (item.fill_type === "auto_calc") {
         out.mode = "auto_calc";
+        if (typeof spuCompanyReadModelReady === "function" && !spuCompanyReadModelReady()) {
+            out.mode = "spu_unavailable";
+            return out;
+        }
+        const proj = typeof spuWorktimeProjectionRoot === "function" ? spuWorktimeProjectionRoot() : null;
+        if (proj) {
+            const ac = proj.autoCalc && proj.autoCalc[mid];
+            if (!ac || !ac.days) return out;
+            const op = String(ac.op || "");
+            if (op === "div") {
+                let sumL = 0;
+                let sumR = 0;
+                let any = false;
+                (days || []).forEach(function (d) {
+                    const iso = typeof spuWorktimeDayIso === "function" ? spuWorktimeDayIso(d) : "";
+                    const cell = iso && ac.days[iso];
+                    if (!cell) return;
+                    const left = Number(cell.left);
+                    const right = Number(cell.right);
+                    if (!Number.isFinite(left) || !Number.isFinite(right)) return;
+                    sumL += left;
+                    sumR += right;
+                    any = true;
+                });
+                if (!any || !sumR) return out;
+                out.present = true;
+                out.value = sumL / sumR;
+                out.series = [out.value];
+                return out;
+            }
+            let tot = 0;
+            let any = false;
+            (days || []).forEach(function (d) {
+                const iso = typeof spuWorktimeDayIso === "function" ? spuWorktimeDayIso(d) : "";
+                const cell = iso && ac.days[iso];
+                if (!cell || cell.value == null) return;
+                const n = Number(cell.value);
+                if (!Number.isFinite(n)) return;
+                tot += n;
+                any = true;
+            });
+            if (!any) return out;
+            out.present = true;
+            out.value = tot;
+            out.series = [tot];
+            return out;
+        }
+        if (typeof wtServerMode !== "undefined" && wtServerMode) {
+            out.mode = "spu_unavailable";
+            return out;
+        }
         const v = autoCalcPeoplePeriodTotal(people, mid, days);
-        if (v == null || !Number.isFinite(Number(v))) return finishOverall(out);
+        if (v == null || !Number.isFinite(Number(v))) return out;
         out.present = true;
         out.value = Number(v);
         out.series = [Number(v)];
@@ -56660,107 +57036,71 @@ function mgmtMetricFact(deptCode, metricId, subId, days, indicator) {
     try {
         const mid = canonicalMetricId(metricId);
         if (!mid) return 0;
+        if (typeof spuCompanyReadModelReady === "function" && !spuCompanyReadModelReady()) {
+            return null;
+        }
         const catalogItem = shopMetricCatalogById(mid);
         const dayList = days || [];
         const agg = mgmtResolveMetricDayAgg(indicator, catalogItem);
         const srcResult = indicator ? String(indicator.source_result || "") : "";
         const workTab = indicator ? String(indicator.source_work_tab_id || "") : "";
-        /* Обычные метрики: group_total обязан учитывать вкладку (как таблица), не весь dept/entries.
-         * Rollup-пилот склада — прежняя ветка ниже, без изменений. */
         const rollupPilot = !!(catalogItem && metricRollupEnabled(catalogItem)
             && metricDepartmentId(catalogItem) !== "shop");
-        /* metric_overall + совместимость legacy shop sales/checks/visitors (без записи в БД). */
         if (!rollupPilot && (srcResult === "metric_overall"
             || (typeof mgmtShopBuiltinUsesOverallCompat === "function"
                 && mgmtShopBuiltinUsesOverallCompat(mid, srcResult)))) {
             const overall = mgmtCollectMetricOverallSeries(mid, subId, dayList);
+            if (overall && overall.mode === "spu_unavailable") return null;
             if (!overall.present) return null;
             if (overall.mode === "auto_calc" && overall.value != null) return Number(overall.value);
             return aggregateMetricNumbers(overall.series, "sum");
         }
         if (!rollupPilot && srcResult === "group_total" && workTab) {
-            const host = String(deptCode || (catalogItem && metricDepartmentId(catalogItem)) || "");
-            const collected = mgmtCollectAssignedWorktimeMetricSeries(host, mid, subId, dayList, workTab);
-            if (!collected.present) {
-                const proj = typeof spuWorktimeCollectMetricSeries === "function"
-                    ? spuWorktimeCollectMetricSeries(mid, dayList, host)
-                    : { present: false, series: [] };
-                if (proj.present) return aggregateMetricNumbers(proj.series, agg);
-                return null;
-            }
-            return aggregateMetricNumbers(collected.series, agg);
+            const gmap = typeof spuProjectionGroupValues === "function"
+                ? spuProjectionGroupValues(mid, workTab)
+                : null;
+            const gseries = typeof spuCollectProjectionValues === "function"
+                ? spuCollectProjectionValues(gmap, dayList)
+                : [];
+            if (!gseries.length) return null;
+            return aggregateMetricNumbers(gseries, agg);
         }
         if (rollupPilot) {
             const src = indicator && indicator.source_result;
-            let rollup = 0;
+            const host = metricRollupDeptCode(catalogItem);
             if (src === "group_total" && indicator.source_work_tab_id) {
-                rollup = metricGroupRollupTotal(catalogItem, indicator.source_work_tab_id, dayList);
-            } else if (src !== "fact") {
-                rollup = metricDeptRollupTotal(catalogItem, dayList);
-            } else {
-                rollup = null;
+                const gmap = spuProjectionGroupValues(mid, indicator.source_work_tab_id);
+                const gseries = spuCollectProjectionValues(gmap, dayList);
+                if (!gseries.length) return null;
+                return aggregateMetricNumbers(gseries, agg === "count" ? "count" : "sum");
             }
-            if (rollup != null) {
-                /* rollup уже сумма по сотрудникам за дни периода; avg/last/count — по дневным итогам */
-                if (agg === "sum" || agg === "count") {
-                    if (agg === "count") {
-                        const series = collectDeptMetricPeriodSeries(
-                            metricRollupDeptCode(catalogItem),
-                            mid,
-                            subId,
-                            dayList,
-                            null
-                        );
-                        return aggregateMetricNumbers(series, "count");
-                    }
-                    return rollup;
-                }
-                /* для avg/last собираем дневные итоги отдела */
-                const byDay = {};
-                dayList.forEach(function (d) {
-                    const key = String(d.month) + "-" + String(d.day);
-                    byDay[key] = 0;
-                });
-                const dept = metricRollupDeptCode(catalogItem);
-                const people = metricRollupPeople(catalogItem);
-                people.forEach(function (e) {
-                    if (!e || !e.id) return;
-                    dayList.forEach(function (d) {
-                        const key = String(d.month) + "-" + String(d.day);
-                        byDay[key] += metricStoredNumber(dept, e.id, d.day, mid, d.month, subId);
-                    });
-                });
-                const daySeries = dayList.map(function (d) {
-                    return byDay[String(d.month) + "-" + String(d.day)] || 0;
-                });
-                return aggregateMetricNumbers(daySeries, agg);
+            if (src !== "fact") {
+                const dmap = spuProjectionMetricValues(mid, host);
+                const dseries = spuCollectProjectionValues(dmap, dayList);
+                if (!dseries.length) return null;
+                return aggregateMetricNumbers(dseries, agg);
             }
         }
         const codes = mgmtMetricFactDeptCodes(deptCode, mid);
         const series = [];
         codes.forEach(function (code) {
-            if (code === "shop") {
-                Array.prototype.push.apply(series, collectShopMetricPeriodSeries(mid, subId, dayList));
-                return;
-            }
-            Array.prototype.push.apply(series, collectDeptMetricPeriodSeries(code, mid, subId, dayList, null));
+            const map = typeof spuProjectionMetricValues === "function"
+                ? spuProjectionMetricValues(mid, code)
+                : null;
+            const part = typeof spuCollectProjectionValues === "function"
+                ? spuCollectProjectionValues(map, dayList)
+                : [];
+            Array.prototype.push.apply(series, part);
         });
-        if (series.length) return aggregateMetricNumbers(series, agg);
-        /* Нет локальных day-facts (срезанный GET) — дневные итоги из проекции СПУ. */
-        let projSeries = [];
-        codes.forEach(function (code) {
-            const proj = spuWorktimeCollectMetricSeries(mid, dayList, code);
-            if (proj && proj.present) Array.prototype.push.apply(projSeries, proj.series);
-        });
-        if (!projSeries.length) {
-            const proj = spuWorktimeCollectMetricSeries(mid, dayList, "");
-            if (proj && proj.present) projSeries = proj.series;
+        if (!series.length) {
+            const map = spuProjectionMetricValues(mid, "");
+            Array.prototype.push.apply(series, spuCollectProjectionValues(map, dayList));
         }
-        if (projSeries.length) return aggregateMetricNumbers(projSeries, agg);
+        if (!series.length) return null;
         return aggregateMetricNumbers(series, agg);
     } catch (err) {
         console.error(err);
-        return 0;
+        return null;
     }
 }
 
@@ -56769,6 +57109,16 @@ function mgmtSalesPlanFact(it) {
     const r = mgmtPeriodRange();
     const month = r.month || String(r.to).slice(0, 7);
     const field = it.source_sales_plan_field || "fact";
+    const root = typeof spuSalesPlanProjectionRoot === "function" ? spuSalesPlanProjectionRoot() : null;
+    if (!root) {
+        if (typeof wtServerMode !== "undefined" && wtServerMode) return null;
+    } else {
+        const monthRow = root[month] && typeof root[month] === "object" ? root[month] : {};
+        const cell = monthRow[viewId === "all" ? "all" : viewId] || { plan: 0, fact: 0, rate: 0 };
+        if (field === "plan") return Number(cell.plan || 0);
+        if (field === "rate") return cell.rate == null ? null : Number(cell.rate);
+        return Number(cell.fact || 0);
+    }
     const readView = function (id) {
         const view = SALES_PLAN_VIEWS[id] || SALES_PLAN_VIEWS.shop;
         const rec = salesPlanMonth(view, month, false);
@@ -56806,6 +57156,15 @@ function mgmtKpiFact(it) {
     try {
         const w = findWorkspaceByCode(dept);
         const rules = ((typeof ensureShopPayroll === "function" ? ensureShopPayroll() : {}) || {}).rules || [];
+        if (typeof wtServerMode !== "undefined" && wtServerMode) {
+            const codes = typeof DEPT_DEFAULTS !== "undefined" ? DEPT_DEFAULTS : [];
+            const missing = codes.some(function (d) {
+                return d && d.code && !(typeof findWorkspaceByCode === "function" && findWorkspaceByCode(d.code));
+            });
+            if (missing || !userHasPerm("salary", "view")) {
+                return { value: null, status: "spu_unavailable" };
+            }
+        }
         ((w && w.employees) || []).forEach(function (e) {
             if (!e || !e.id) return;
             rules.forEach(function (rule) {
@@ -59180,6 +59539,19 @@ function renderSpuPlansTabHtml() {
 
 function mgmtReadIndicator(it, stack) {
     if (!it || it.is_deleted) return { value: null, status: "missing" };
+    const spuNeedsModel = it.source_type === "worktime_metric" || it.source_type === "METRIC"
+        || it.source_type === "timesheet" || it.source_type === "staff_directory"
+        || it.source_type === "sales_plan" || it.source_type === "kpi"
+        || it.source_type === "calculated" || it.source_type === "aggregate_children"
+        || (Array.isArray(it.sources) && it.sources.length);
+    if (spuNeedsModel && typeof spuCompanyReadModelReady === "function" && !spuCompanyReadModelReady()
+        && it.source_type !== "manual" && it.source_type !== "one_c_future") {
+        return spuUnavailableRead();
+    }
+    if (it.source_type === "sales_plan" && typeof wtServerMode !== "undefined" && wtServerMode
+        && !(typeof spuSalesPlanProjectionRoot === "function" && spuSalesPlanProjectionRoot())) {
+        return spuUnavailableRead();
+    }
     if (!it._skipSources && it.source_type !== "aggregate_children") {
         if (it.source_type !== "manual" && Array.isArray(it.sources) && it.sources.length) return mgmtReadFromSources(it, stack);
         if (it.source_type === "calculated" && ((it.formula_expr && it.formula_expr.length) || (it.aggregation_type === "formula"))) {
@@ -59196,7 +59568,13 @@ function mgmtReadIndicator(it, stack) {
         return { value: null, status: "one_c" };
     }
     if (type === "manual") return { value: mgmtManualFact(it.indicator_id), status: "manual" };
-    if (type === "METRIC") return { value: mgmtMetricFact(it.department_id, it.source_metric_id, it.source_submetric_id, days, it), status: "auto" };
+    if (type === "METRIC") {
+        const mv = mgmtMetricFact(it.department_id, it.source_metric_id, it.source_submetric_id, days, it);
+        if (mv == null && typeof spuCompanyReadModelReady === "function" && !spuCompanyReadModelReady()) {
+            return spuUnavailableRead();
+        }
+        return { value: mv, status: "auto" };
+    }
     if (type === "timesheet") {
         if (it.source_timesheet_agg === "headcount") {
             const val = mgmtTimesheetFact(it.department_id, it.source_timesheet_agg, days);
@@ -59209,10 +59587,20 @@ function mgmtReadIndicator(it, stack) {
             }
             return { value: val, status: "auto" };
         }
-        return { value: mgmtTimesheetFact(it.department_id, it.source_timesheet_agg, days), status: "auto" };
+        const tsVal = mgmtTimesheetFact(it.department_id, it.source_timesheet_agg, days);
+        if (tsVal == null && typeof wtServerMode !== "undefined" && wtServerMode) {
+            return spuUnavailableRead();
+        }
+        return { value: tsVal, status: "auto" };
     }
     if (type === "staff_directory") return mgmtReadStaffDirectoryValue(it, it.department_id || "");
-    if (type === "worktime_metric") return { value: mgmtMetricFact(it.department_id, it.source_metric_id, it.source_submetric_id, days, it), status: "auto" };
+    if (type === "worktime_metric") {
+        const mv = mgmtMetricFact(it.department_id, it.source_metric_id, it.source_submetric_id, days, it);
+        if (mv == null && typeof spuCompanyReadModelReady === "function" && !spuCompanyReadModelReady()) {
+            return spuUnavailableRead();
+        }
+        return { value: mv, status: "auto" };
+    }
     if (type === "sales_plan") {
         if (typeof mgmtSpuWeekStartDayFor === "function" && mgmtSpuWeekStartDayFor(it) === 3
             && typeof mgmtPeriodKind !== "undefined" && mgmtPeriodKind === "week") {
@@ -59265,8 +59653,13 @@ function mgmtReadIndicator(it, stack) {
         const left = mgmtIndicators().find(function (x) { return x.indicator_id === it.calc_left_id; });
         const right = mgmtIndicators().find(function (x) { return x.indicator_id === it.calc_right_id; });
         const next = seen.concat([it.indicator_id]);
-        const lv = left ? mgmtReadIndicator(left, next).value : null;
-        const rv = right ? mgmtReadIndicator(right, next).value : null;
+        const lread = left ? mgmtReadIndicator(left, next) : null;
+        const rread = right ? mgmtReadIndicator(right, next) : null;
+        if ((lread && lread.status === "spu_unavailable") || (rread && rread.status === "spu_unavailable")) {
+            return spuUnavailableRead();
+        }
+        const lv = lread ? lread.value : null;
+        const rv = rread ? rread.value : null;
         const a = Number(lv);
         const b = Number(rv);
         if (!Number.isFinite(a) || !Number.isFinite(b)) return { value: null, status: "auto" };
@@ -61536,6 +61929,7 @@ function mgmtPfKeepFractionUnit(it) {
 function mgmtPfFormatValue(it, value, status) {
     if (status === "one_c") return "Источник 1С не подключен";
     if (status === "unfrozen") return "не зафиксировано";
+    if (status === "spu_unavailable") return "Ошибка загрузки данных СПУ";
     if (status === "error") return "ошибка периода";
     if (value == null || value === "") return "—";
     const n = Number(value);

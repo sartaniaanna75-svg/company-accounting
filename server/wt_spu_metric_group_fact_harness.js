@@ -190,4 +190,39 @@ assert(v === 527470, "only present day");
 // Prove entries unused even if huge
 assert(entries[0].values.m_loaded === 840772, "fixture entries exist");
 
+// 7) SPU group_total must read full projection, not partial local assigned series
+function spuGroupTotalFromProjection(groupTotalValues, metricId, workTabId, dayList, agg) {
+  const map = groupTotalValues && groupTotalValues[String(metricId) + "|" + String(workTabId)];
+  const series = [];
+  (dayList || []).forEach(function (d) {
+    const iso = d.iso || ((d.month || "") + "-" + ("0" + d.day).slice(-2));
+    (map && map[iso] || []).forEach(function (n) {
+      if (Number.isFinite(Number(n))) series.push(Number(n));
+    });
+  });
+  if (!series.length) return null;
+  return aggregateMetricNumbers(series, agg || "sum");
+}
+
+const partialLocal = mgmtMetricFactGroupTotal(Object.assign({}, baseOpts, {
+  hostDept: "warehouse",
+  metricId: "m_checks",
+  workTabId: "cashiers",
+  days: [{ day: 26, month: MONTH, iso: "2026-11-26" }],
+  peopleForTab: function () { return [{ id: "e_wh" }]; },
+  factDeptFor: function () { return "warehouse"; },
+  factsRoot: {
+    warehouse: { "2026-11": { e_wh: { "26": { m_checks: 42 } } } }
+  }
+}));
+assert(partialLocal === 42, "DOC: partial local warehouse-only = 42");
+
+const fullProj = {
+  "m_checks|cashiers": { "2026-11-26": [42, 78] }
+};
+v = spuGroupTotalFromProjection(fullProj, "m_checks", "cashiers", [{ iso: "2026-11-26" }], "sum");
+assert(v === 120, "SPU projection includes office home facts 42+78");
+v = spuGroupTotalFromProjection({}, "m_checks", "cashiers", [{ iso: "2026-11-26" }], "sum");
+assert(v === null, "missing projection group → null, not partial 42");
+
 console.log("wt_spu_metric_group_fact_harness: OK");

@@ -8439,6 +8439,65 @@ class WtOpsFoundationTests(unittest.TestCase):
             before,
         )
 
+    def test_ops_warehouse_inventory_comments_allowed_for_wh_input(self):
+        """metricsInput склада пишет inventoryComments; суммы дня и магазин не затрагиваются."""
+        self.assertIn("inventoryComments", wt_api.METRIC_INPUT_KEYS)
+        wh = self.store["payload"].setdefault("deptMetrics", {}).setdefault("warehouse", {})
+        wh.setdefault("inventoryResults", {}).setdefault("2026-11", {})["7"] = {
+            "posting": 100,
+            "writeoff": 40,
+            "result": 60,
+            "posting_filled": True,
+            "writeoff_filled": True,
+            "history": [],
+        }
+        cookie_wh, _ = self.login("usr_wh", "2222")
+        st, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.warehouse.inventoryComments.2026-11.7",
+                    "expected_v": 0,
+                    "value": {
+                        "text": "Недостача по строке 1\nИзлишек по строке 2",
+                        "updated_at": "2026-11-07T10:00:00",
+                        "updated_by_user_id": "usr_wh",
+                    },
+                }
+            },
+            cookie=cookie_wh,
+        )
+        self.assertTrue(st.startswith("200"), st)
+        day_c = self.store["payload"]["deptMetrics"]["warehouse"]["inventoryComments"]["2026-11"]["7"]
+        self.assertEqual(day_c["text"], "Недостача по строке 1\nИзлишек по строке 2")
+        day_r = self.store["payload"]["deptMetrics"]["warehouse"]["inventoryResults"]["2026-11"]["7"]
+        self.assertEqual(day_r["posting"], 100)
+        self.assertEqual(day_r["writeoff"], 40)
+        self.assertEqual(day_r["result"], 60)
+        cookie_shop, _ = self.login("usr_001", "1111")
+        before = json.loads(json.dumps(
+            self.store["payload"]["deptMetrics"]["warehouse"].get("inventoryComments")
+        ))
+        st2, data2, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.warehouse.inventoryComments.2026-11.8",
+                    "expected_v": 0,
+                    "value": {"text": "чужой комментарий"},
+                }
+            },
+            cookie=cookie_shop,
+        )
+        self.assertTrue(st2.startswith("403"), st2)
+        self.assertEqual(data2.get("error"), "forbidden")
+        self.assertEqual(
+            self.store["payload"]["deptMetrics"]["warehouse"].get("inventoryComments"),
+            before,
+        )
+
     def test_ops_sales_call_actors_allowed_for_drivers_input(self):
         """metricsInput drivers пишет salesCallActors; shop не пишет (whitelist + dept)."""
         self.assertIn("salesCallActors", wt_api.METRIC_INPUT_KEYS)
@@ -11888,6 +11947,7 @@ class WtCriticalSilentSaveFixTests(unittest.TestCase):
         self.assertIn('service: "invPosting"', svc)
         self.assertIn('service: "invWriteoff"', svc)
         self.assertIn('service: "invResult"', svc)
+        self.assertIn('service: "invComment"', svc)
         fields = self._fn("deptMetricFields", "deptCatalogDaySum")
         self.assertIn("deptManagerRecountServiceFields(", fields)
         # Регресс магазина: shop-путь не тронут.
@@ -13109,7 +13169,7 @@ class WtSpuMetricGroupFactMarkerTests(unittest.TestCase):
             : src.find("function mgmtSalesPlanFact(")
         ]
         self.assertIn('srcResult === "group_total"', fact_fn)
-        self.assertIn("mgmtCollectAssignedWorktimeMetricSeries(", fact_fn)
+        self.assertIn("spuProjectionGroupValues(", fact_fn)
         self.assertIn("return null", fact_fn)
         collect_fn = src[
             src.find("function mgmtCollectAssignedWorktimeMetricSeries(")
@@ -13224,7 +13284,7 @@ class WtSpuSourceGroupUxMarkerTests(unittest.TestCase):
             src.find("function mgmtMetricFact(")
             : src.find("function mgmtSalesPlanFact(")
         ]
-        self.assertIn("mgmtCollectAssignedWorktimeMetricSeries(", fact_fn)
+        self.assertIn("spuProjectionGroupValues(", fact_fn)
         self.assertIn("mgmtCollectMetricOverallSeries(", fact_fn)
         self.assertIn('srcResult === "metric_overall"', fact_fn)
 
@@ -13604,7 +13664,7 @@ class WtSpuWorktimePlanFormulaMarkerTests(unittest.TestCase):
             src.find("function mgmtMetricFact(")
             : src.find("function mgmtSalesPlanFact(")
         ]
-        self.assertIn("mgmtCollectAssignedWorktimeMetricSeries(", fact_fn)
+        self.assertIn("spuProjectionGroupValues(", fact_fn)
 
     def test_harness_worktime_plan_formula(self):
         harness = Path(__file__).resolve().parent.joinpath(
@@ -13653,7 +13713,7 @@ class WtSpuIndicatorSoftSyncPersistMarkerTests(unittest.TestCase):
             src.find("function mgmtMetricFact(")
             : src.find("function mgmtSalesPlanFact(")
         ]
-        self.assertIn("mgmtCollectAssignedWorktimeMetricSeries(", fact_fn)
+        self.assertIn("spuProjectionGroupValues(", fact_fn)
         self.assertIn('srcResult === "group_total"', fact_fn)
 
     def test_harness_indicator_softsync_persist(self):
@@ -15714,6 +15774,197 @@ class WtSpuWorktimeOverallProjectionTests(unittest.TestCase):
             self.skipTest("node недоступен для worktime overall harness")
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
         self.assertIn("wt_spu_worktime_overall_harness: OK", proc.stdout)
+
+
+class WtSpuCompanyWideReadModelTests(unittest.TestCase):
+    """СПУ: полный group_total из домашних фактов, без raw чужих deptMetrics."""
+
+    def _payload(self):
+        return {
+            "shopMetricCatalog": {
+                "items": [
+                    {
+                        "id": "metric_custom_037_tq74r",
+                        "name": "Количество чеков Склад",
+                        "department_id": "warehouse",
+                        "use_in_spu": True,
+                        "assignments": [
+                            {
+                                "assign_mode": "specific",
+                                "department_id": "warehouse",
+                                "work_tab_id": "cashiers",
+                                "employee_ids": ["emp_026"],
+                                "extra_employee_ids": ["emp_014"],
+                            }
+                        ],
+                    }
+                ]
+            },
+            "management": {
+                "indicators": [
+                    {
+                        "indicator_id": "mind_064",
+                        "source_type": "worktime_metric",
+                        "source_metric_id": "metric_custom_037_tq74r",
+                        "source_result": "group_total",
+                        "source_work_tab_id": "cashiers",
+                        "department_id": "warehouse",
+                    }
+                ]
+            },
+            "deptMetrics": {
+                "warehouse": {
+                    "facts": {
+                        "2026-11": {
+                            "emp_026": {"26": {"metric_custom_037_tq74r": 42}},
+                        }
+                    }
+                },
+                "office": {
+                    "facts": {
+                        "2026-11": {
+                            "emp_014": {"26": {"metric_custom_037_tq74r": 78}},
+                        }
+                    }
+                },
+            },
+            "workspaces": [
+                {
+                    "code": "warehouse",
+                    "employees": [{"id": "emp_026", "jobStatus": "working"}],
+                    "timesheet": {},
+                },
+                {
+                    "code": "office",
+                    "employees": [{"id": "emp_014", "jobStatus": "working"}],
+                    "timesheet": {},
+                },
+            ],
+            "shopSalesPlan": {"months": {"2026-11": {"plan_sales": 1000, "fact_source": "manual", "manual_fact_sales": 800}}},
+            "deptSalesPlans": {
+                "warehouse": {"months": {"2026-11": {"plan_sales": 500, "manual_fact_sales": 400}}},
+                "sales": {"months": {"2026-11": {"plan_sales": 700, "fact_source": "manual", "manual_fact_sales": 350}}},
+            },
+        }
+
+    def test_group_total_includes_office_home_facts(self):
+        out = wt_api.spu_worktime_overall_by_day(self._payload())
+        vals = out["groupTotalValues"]["metric_custom_037_tq74r|cashiers"]["2026-11-26"]
+        self.assertEqual(sorted(vals), [42.0, 78.0])
+        dumped = json.dumps(out["groupTotalValues"])
+        self.assertNotIn("emp_026", dumped)
+        self.assertNotIn("emp_014", dumped)
+
+    def test_warehouse_spu_user_gets_full_group_total_not_office_raw(self):
+        user = {
+            "user_id": "u_lera",
+            "role": "user",
+            "is_active": True,
+            "departments": ["warehouse", "drivers", "spu"],
+            "permissions": {
+                "managementIndicators": "view",
+                "metrics": "view",
+                "metricsInput": "view",
+            },
+        }
+        filtered = wt_api.filter_state_payload(self._payload(), user)
+        self.assertNotIn("office", filtered.get("deptMetrics") or {})
+        self.assertIn("warehouse", filtered.get("deptMetrics") or {})
+        self.assertNotIn("office", [w.get("code") for w in filtered.get("workspaces") or []])
+        proj = filtered["spuWorktimeOverallByDay"]
+        vals = proj["groupTotalValues"]["metric_custom_037_tq74r|cashiers"]["2026-11-26"]
+        self.assertEqual(sorted(vals), [42.0, 78.0])
+        self.assertIn("spuSalesPlanByMonth", filtered)
+        self.assertEqual(filtered["spuSalesPlanByMonth"]["2026-11"]["shop"]["plan"], 1000)
+        self.assertNotIn("shopSalesPlan", filtered)
+        self.assertNotIn("repSales", filtered)
+
+    def test_shop_and_warehouse_spu_users_see_same_projection(self):
+        payload = self._payload()
+        shop_user = {
+            "user_id": "u_shop",
+            "role": "user",
+            "is_active": True,
+            "departments": ["shop", "spu"],
+            "permissions": {"managementIndicators": "view", "metrics": "view"},
+        }
+        wh_user = {
+            "user_id": "u_wh",
+            "role": "user",
+            "is_active": True,
+            "departments": ["warehouse", "spu"],
+            "permissions": {"managementIndicators": "view", "metrics": "view"},
+        }
+        a = wt_api.filter_state_payload(payload, shop_user)
+        b = wt_api.filter_state_payload(payload, wh_user)
+        self.assertEqual(
+            a["spuWorktimeOverallByDay"]["groupTotalValues"],
+            b["spuWorktimeOverallByDay"]["groupTotalValues"],
+        )
+        self.assertEqual(a["spuSalesPlanByMonth"], b["spuSalesPlanByMonth"])
+        self.assertNotIn("deptMetrics", a)
+        self.assertFalse(wt_api.ops_path_allowed(shop_user, "deptMetrics.warehouse.facts.2026-11.emp_026.26.metric_custom_037_tq74r"))
+
+    def test_no_spu_no_sales_plan_slice(self):
+        user = {
+            "user_id": "u_shop_only",
+            "role": "user",
+            "is_active": True,
+            "departments": ["shop"],
+            "permissions": {"metrics": "view", "managementIndicators": "none"},
+        }
+        filtered = wt_api.filter_state_payload(self._payload(), user)
+        self.assertNotIn("spuWorktimeOverallByDay", filtered)
+        self.assertNotIn("spuSalesPlanByMonth", filtered)
+
+    def test_client_reads_projection_not_partial_local(self):
+        src = Path(__file__).resolve().parents[1].joinpath("app.html").read_text(encoding="utf-8")
+        self.assertIn("function spuCompanyReadModelReady(", src)
+        self.assertIn("Ошибка загрузки данных СПУ", src)
+        self.assertIn("spuProjectionGroupValues(", src)
+        self.assertIn("spuSalesPlanByMonth", src)
+        fact = src[src.find("function mgmtMetricFact(") : src.find("function mgmtSalesPlanFact(")]
+        self.assertNotIn("mgmtCollectAssignedWorktimeMetricSeries(", fact)
+        self.assertNotIn("collectDeptMetricPeriodSeries(", fact)
+
+    def test_department_total_includes_office_home_facts(self):
+        out = wt_api.spu_worktime_overall_by_day(self._payload())
+        vals = out["deptMetricValues"]["warehouse"]["metric_custom_037_tq74r"]["2026-11-26"]
+        self.assertEqual(sorted(vals), [42.0, 78.0])
+        self.assertEqual(out["deptMetrics"]["warehouse"]["metric_custom_037_tq74r"]["2026-11-26"], 120)
+        self.assertNotIn("office", out.get("deptMetrics") or {})
+
+    def test_auto_calc_projection_without_employee_ids(self):
+        payload = self._payload()
+        payload["shopMetricCatalog"]["items"].append({
+            "id": "metric_custom_033",
+            "department_id": "warehouse",
+            "use_in_spu": True,
+        })
+        payload["shopMetricCatalog"]["items"].append({
+            "id": "metric_avg_wh",
+            "department_id": "warehouse",
+            "use_in_spu": True,
+            "fill_type": "auto_calc",
+            "formula": {"op": "div", "left": "metric_custom_033", "right": "metric_custom_037_tq74r"},
+            "assignments": [{
+                "assign_mode": "specific",
+                "department_id": "warehouse",
+                "work_tab_id": "cashiers",
+                "employee_ids": ["emp_026"],
+                "extra_employee_ids": ["emp_014"],
+            }],
+        })
+        payload["deptMetrics"]["warehouse"]["facts"]["2026-11"]["emp_026"]["26"]["metric_custom_033"] = 210
+        payload["deptMetrics"]["office"]["facts"]["2026-11"]["emp_014"]["26"]["metric_custom_033"] = 390
+        out = wt_api.spu_worktime_overall_by_day(payload)
+        cell = out["autoCalc"]["metric_avg_wh"]["days"]["2026-11-26"]
+        self.assertEqual(cell["left"], 600)
+        self.assertEqual(cell["right"], 120)
+        self.assertAlmostEqual(cell["value"], 5.0)
+        dumped = json.dumps(out["autoCalc"])
+        self.assertNotIn("emp_026", dumped)
+        self.assertNotIn("emp_014", dumped)
 
 
 class WtSpuFinrecAdminGetStateTests(unittest.TestCase):

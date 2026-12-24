@@ -1083,6 +1083,7 @@ METRIC_INPUT_KEYS = frozenset(
         "channels",
         "recountResponsible",
         "inventoryResults",
+        "inventoryComments",
         "dayRoles",
         "entries",
         # Замещение обзвона ОПТ: deptMetrics.drivers.salesCallActors.<month>.<salesRepId>.<day>
@@ -6574,6 +6575,46 @@ def _spu_sum_category_stores(
             )
 
 
+def _spu_sum_shop_other_metrics(
+    shop: dict,
+    metrics_out: dict[str, dict[str, float]],
+    wanted: set[str] | None,
+) -> None:
+    """facts, затем category-store; один emp/day/metric не суммируется дважды."""
+    seen: set[tuple[str, str, str]] = set()
+
+    def take(store: Any) -> None:
+        if not isinstance(store, dict):
+            return
+        for month, emps in store.items():
+            if not isinstance(emps, dict):
+                continue
+            for emp_id, days in emps.items():
+                eid = str(emp_id or "")
+                if not eid or eid in _SPU_CHANNEL_IDS or not isinstance(days, dict):
+                    continue
+                for day, rec in days.items():
+                    iso = _spu_day_iso(str(month), day)
+                    if not iso or not isinstance(rec, dict):
+                        continue
+                    for key in rec.keys():
+                        mid = _spu_canonical_metric_id(key)
+                        if not mid or (wanted is not None and mid not in wanted):
+                            continue
+                        cell = (eid, iso, mid)
+                        if cell in seen:
+                            continue
+                        val = _spu_rec_metric_value(rec, mid)
+                        if val is None:
+                            continue
+                        seen.add(cell)
+                        _spu_add_metric_day(metrics_out, mid, iso, val)
+
+    take(shop.get("facts"))
+    for cat in ("pickers", "cashiers", "managers"):
+        take(shop.get(cat))
+
+
 def _spu_build_timesheet_day_aggs(payload: dict) -> dict[str, dict[str, dict[str, float]]]:
     """dept → iso → {ya,hours,late,skip,sick,vacation,weekend,personal}."""
     out: dict[str, dict[str, dict[str, float]]] = {}
@@ -7412,48 +7453,414 @@ def spu_headcount_correct_fact(
     return {"ok": True, "record": week_bucket[sk]}
 
 
-def spu_worktime_overall_by_day(payload: dict) -> dict | None:
-    """
-    GET-only проекция дневных агрегатов WorkTime для План–факта СПУ.
-    Без сырых employee-day ячеек, без чужих shopMetrics/deptMetrics целиком.
-    Не для SoftSync/OPS.
-    Структура:
-      metrics: metric_id → {YYYY-MM-DD: number}   # магазин / builtins overall
-      deptMetrics: dept → metric_id → {YYYY-MM-DD: number}
-      timesheet: dept → {YYYY-MM-DD: {ya,hours,...}}
-      staffDirectory: dept → {YYYY-MM-DD: count}
-      headcountFte: dept|"" → {weekEndIso: shareSum}  # зеркало FTE, без round
-    """
-    if not isinstance(payload, dict):
-        return None
-    wanted = _spu_collect_indicator_metric_ids(payload)
-    metrics_out: dict[str, dict[str, float]] = {}
-    dept_out: dict[str, dict[str, dict[str, float]]] = {}
+_SPU_GET_ONLY_PAYLOAD_KEYS = (
+    "spuWorktimeOverallByDay",
+    "spuSalesPlanByMonth",
+    "spuFrTerritoryRevenueByDay",
+)
 
-    shop = payload.get("shopMetrics")
+
+def _strip_spu_get_only_keys(payload: dict | None) -> dict | None:
+    if not isinstance(payload, dict):
+        return payload
+    for key in _SPU_GET_ONLY_PAYLOAD_KEYS:
+        payload.pop(key, None)
+    return payload
+
+
+def _spu_empty_worktime_projection() -> dict:
+    return {
+        "metrics": {},
+        "deptMetrics": {},
+        "metricValues": {},
+        "deptMetricValues": {},
+        "groupTotalValues": {},
+        "autoCalc": {},
+        "timesheet": {},
+        "staffDirectory": {},
+        "headcountFte": {},
+    }
+
+
+def _spu_parse_number(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        n = float(str(raw).replace(" ", "").replace(",", ".") or 0)
+    except (TypeError, ValueError):
+        return None
+    if n != n:
+        return None
+    return n
+
+
+def _spu_rec_metric_value(rec: Any, metric_id: str) -> float | None:
+    if not isinstance(rec, dict):
+        return None
+    mid = _spu_canonical_metric_id(metric_id)
+    if not mid:
+        return None
+    raw = rec.get(mid)
+    if raw is None or raw == "":
+        # Иногда ключ факта ещё в alias-форме.
+        for key, val in rec.items():
+            if _spu_canonical_metric_id(key) == mid and not str(key).endswith("Mark"):
+                raw = val
+                break
+    num = _spu_parse_number(raw)
+    if num is not None:
+        return num
+    mark = rec.get(mid + "Mark")
+    if mark == "done":
+        return 1.0
+    if mark == "fail":
+        return 0.0
+    return None
+
+
+def _spu_append_metric_value(
+    bucket: dict[str, dict[str, list[float]]],
+    metric_id: str,
+    iso: str,
+    value: Any,
+) -> None:
+    mid = _spu_canonical_metric_id(metric_id)
+    num = _spu_parse_number(value)
+    if not mid or not iso or num is None:
+        return
+    row = bucket.setdefault(mid, {})
+    row.setdefault(iso, []).append(_spu_money(num))
+
+
+def _spu_catalog_items(payload: dict) -> list[dict]:
+    catalog = payload.get("shopMetricCatalog") if isinstance(payload, dict) else None
+    items = None
+    if isinstance(catalog, dict):
+        items = catalog.get("items")
+    elif isinstance(catalog, list):
+        items = catalog
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if isinstance(it, dict) and (it.get("id") or it.get("metric_id"))]
+
+
+def _spu_metric_department_id(item: dict | None) -> str:
+    if not isinstance(item, dict):
+        return "shop"
+    dept = str(item.get("department_id") or "").strip()
+    if dept:
+        return dept
+    return "shop"
+
+
+def _spu_employee_index(payload: dict) -> tuple[dict[str, str], dict[str, dict], dict[str, list[tuple[str, dict]]]]:
+    """home dept, unique-preferred card, all cards by employee_id."""
+    home: dict[str, str] = {}
+    cards: dict[str, dict] = {}
+    all_cards: dict[str, list[tuple[str, dict]]] = {}
+    workspaces = payload.get("workspaces") if isinstance(payload, dict) else None
+    if not isinstance(workspaces, list):
+        return home, cards, all_cards
+    for ws in workspaces:
+        if not isinstance(ws, dict):
+            continue
+        if str(ws.get("type") or "") == "summary":
+            continue
+        code = str(ws.get("code") or "").strip()
+        if code not in PAYROLL_DEPT_CODES:
+            continue
+        emps = ws.get("employees")
+        if not isinstance(emps, list):
+            continue
+        for emp in emps:
+            if not isinstance(emp, dict):
+                continue
+            eid = str(emp.get("id") or "").strip()
+            if not eid or eid in _SPU_CHANNEL_IDS:
+                continue
+            all_cards.setdefault(eid, []).append((code, emp))
+            if eid not in home:
+                home[eid] = code
+                cards[eid] = emp
+    return home, cards, all_cards
+
+
+def _spu_employee_is_working(emp: dict | None) -> bool:
+    if not isinstance(emp, dict):
+        return True
+    return str(emp.get("jobStatus") or "") != "fired"
+
+
+def _spu_employee_in_assignment_dept(
+    emp_id: str,
+    host: str,
+    home: dict[str, str],
+    all_cards: dict[str, list[tuple[str, dict]]],
+) -> bool:
+    home_code = home.get(emp_id) or ""
+    if host == "shop" and home_code in TERRITORY_CODES:
+        return False
+    if host != "shop" and home_code == "shop":
+        return False
+    for code, _emp in all_cards.get(emp_id) or []:
+        if code == host:
+            return True
+    return home_code == host
+
+
+def _spu_host_metric_has_data(payload: dict, host: str, emp_id: str, metric_id: str) -> bool:
+    mid = _spu_canonical_metric_id(metric_id)
+    if host == "shop":
+        shop = payload.get("shopMetrics") if isinstance(payload, dict) else None
+        stores = []
+        if isinstance(shop, dict):
+            stores.append(shop.get("facts"))
+            for cat in ("cashiers", "pickers", "managers"):
+                stores.append(shop.get(cat))
+        for store in stores:
+            if not isinstance(store, dict):
+                continue
+            for _month, emps in store.items():
+                days = emps.get(emp_id) if isinstance(emps, dict) else None
+                if not isinstance(days, dict):
+                    continue
+                for rec in days.values():
+                    if _spu_rec_metric_value(rec, mid) is not None:
+                        return True
+        return False
+    dept_metrics = payload.get("deptMetrics") if isinstance(payload, dict) else None
+    if not isinstance(dept_metrics, dict):
+        return False
+    for code in TERRITORY_CODES:
+        branch = dept_metrics.get(code)
+        facts = branch.get("facts") if isinstance(branch, dict) else None
+        if not isinstance(facts, dict):
+            continue
+        for _month, emps in facts.items():
+            days = emps.get(emp_id) if isinstance(emps, dict) else None
+            if not isinstance(days, dict):
+                continue
+            for rec in days.values():
+                if _spu_rec_metric_value(rec, mid) is not None:
+                    return True
+    return False
+
+
+def _spu_home_metric_values(
+    payload: dict,
+    home_code: str,
+    emp_id: str,
+    metric_id: str,
+    computed: dict[tuple[str, str, str], float] | None = None,
+) -> list[tuple[str, float]]:
+    """Все дневные факты сотрудника в домашнем store: (iso, value)."""
+    out: list[tuple[str, float]] = []
+    mid = _spu_canonical_metric_id(metric_id)
+    if not home_code or not emp_id or not mid:
+        return out
+    if computed:
+        for (c_emp, iso, c_mid), val in computed.items():
+            if c_emp == emp_id and c_mid == mid:
+                out.append((iso, val))
+        if out:
+            return out
+    stores: list[Any] = []
+    if home_code == "shop":
+        shop = payload.get("shopMetrics") if isinstance(payload, dict) else None
+        if isinstance(shop, dict):
+            stores.append(shop.get("facts"))
+            for cat in ("cashiers", "pickers", "managers"):
+                stores.append(shop.get(cat))
+    else:
+        branch = ((payload.get("deptMetrics") or {}) if isinstance(payload, dict) else {}).get(home_code)
+        if isinstance(branch, dict):
+            stores.append(branch.get("facts"))
+    seen: set[str] = set()
+    for store in stores:
+        if not isinstance(store, dict):
+            continue
+        for month, emps in store.items():
+            days = emps.get(emp_id) if isinstance(emps, dict) else None
+            if not isinstance(days, dict):
+                continue
+            for day, rec in days.items():
+                iso = _spu_day_iso(str(month), day)
+                if not iso or iso in seen:
+                    continue
+                val = _spu_rec_metric_value(rec, mid)
+                if val is None:
+                    continue
+                seen.add(iso)
+                out.append((iso, val))
+    return out
+
+
+def _spu_assignment_people_for_tab(
+    payload: dict,
+    item: dict,
+    host: str,
+    tab: str,
+    home: dict[str, str],
+    cards: dict[str, dict],
+    all_cards: dict[str, list[tuple[str, dict]]],
+) -> list[str]:
+    mid = _spu_canonical_metric_id(item.get("id") or item.get("metric_id"))
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def add(eid: str) -> None:
+        if not eid or eid in seen or eid in _SPU_CHANNEL_IDS:
+            return
+        seen.add(eid)
+        out.append(eid)
+
+    assignments = item.get("assignments")
+    if not isinstance(assignments, list) or not assignments:
+        return out
+    for row in assignments:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("department_id") or "") != host or str(row.get("work_tab_id") or "") != tab:
+            continue
+        mode = str(row.get("assign_mode") or "")
+        if mode == "specific":
+            for raw_id in row.get("employee_ids") or []:
+                eid = str(raw_id or "").strip()
+                emp = cards.get(eid)
+                if not emp:
+                    continue
+                if not _spu_employee_in_assignment_dept(eid, host, home, all_cards):
+                    continue
+                if not _spu_employee_is_working(emp) and not _spu_host_metric_has_data(
+                    payload, host, eid, mid
+                ):
+                    continue
+                add(eid)
+        else:
+            pool_codes = [host] if host == "shop" else [host]
+            workspaces = payload.get("workspaces") if isinstance(payload, dict) else None
+            if isinstance(workspaces, list):
+                for ws in workspaces:
+                    if not isinstance(ws, dict) or str(ws.get("code") or "") not in pool_codes:
+                        continue
+                    for emp in ws.get("employees") or []:
+                        if not isinstance(emp, dict):
+                            continue
+                        eid = str(emp.get("id") or "").strip()
+                        if not eid or not _spu_employee_is_working(emp):
+                            continue
+                        if not _spu_employee_in_assignment_dept(eid, host, home, all_cards):
+                            continue
+                        pos_id = str(row.get("position_id") or "")
+                        if pos_id and str(emp.get("position_id") or "") != pos_id:
+                            continue
+                        if host == "shop":
+                            group = str(
+                                emp.get("work_group_id")
+                                or emp.get("work_tab_id")
+                                or emp.get("primary_work_tab_id")
+                                or ""
+                            )
+                            if group and group != tab:
+                                continue
+                        add(eid)
+        for raw_id in row.get("extra_employee_ids") or []:
+            eid = str(raw_id or "").strip()
+            hits = all_cards.get(eid) or []
+            if len(hits) != 1:
+                continue
+            emp = hits[0][1]
+            if not _spu_employee_is_working(emp) and not _spu_host_metric_has_data(
+                payload, host, eid, mid
+            ):
+                continue
+            add(eid)
+    return out
+
+
+def _spu_collect_dept_metric_values(
+    payload: dict,
+    wanted: set[str] | None,
+) -> tuple[dict[str, dict[str, list[float]]], dict[str, dict[str, dict[str, list[float]]]]]:
+    shop_values: dict[str, dict[str, list[float]]] = {}
+    dept_values: dict[str, dict[str, dict[str, list[float]]]] = {}
+    shop = payload.get("shopMetrics") if isinstance(payload, dict) else None
     if isinstance(shop, dict):
-        # sales/checks — только cashiers + каналы (как cashiers_shop overall), без двойного учёта facts.
-        _spu_sum_shop_cashiers_and_channels(shop, metrics_out)
-        _spu_sum_store_visitors(shop, metrics_out)
-        _spu_sum_inventory_results(shop, "store_metric_inventory_result", metrics_out)
-        wanted_other = set(wanted) - {"metric_sales", "metric_checks", "store_metric_visitors"}
+        seen_shop: set[tuple[str, str, str]] = set()
         facts = shop.get("facts")
         if isinstance(facts, dict):
             for month, emps in facts.items():
-                _spu_sum_emp_day_maps(emps, str(month), metrics_out, wanted_other)
-        _spu_sum_category_stores(shop, metrics_out, wanted_other)
-
-    dept_metrics = payload.get("deptMetrics")
+                if not isinstance(emps, dict):
+                    continue
+                for emp_id, days in emps.items():
+                    if str(emp_id or "") in _SPU_CHANNEL_IDS or not isinstance(days, dict):
+                        continue
+                    for day, rec in days.items():
+                        iso = _spu_day_iso(str(month), day)
+                        if not iso or not isinstance(rec, dict):
+                            continue
+                        for key, raw in rec.items():
+                            mid = _spu_canonical_metric_id(key)
+                            if not mid or (wanted is not None and mid not in wanted):
+                                continue
+                            val = _spu_rec_metric_value(rec, mid)
+                            if val is None:
+                                continue
+                            seen_shop.add((str(emp_id), iso, mid))
+                            _spu_append_metric_value(shop_values, mid, iso, val)
+        for cat in ("pickers", "cashiers", "managers"):
+            block = shop.get(cat)
+            if not isinstance(block, dict):
+                continue
+            for month, emps in block.items():
+                if not isinstance(emps, dict):
+                    continue
+                for emp_id, days in emps.items():
+                    if str(emp_id or "") in _SPU_CHANNEL_IDS or not isinstance(days, dict):
+                        continue
+                    for day, rec in days.items():
+                        iso = _spu_day_iso(str(month), day)
+                        if not iso or not isinstance(rec, dict):
+                            continue
+                        for key in rec.keys():
+                            mid = _spu_canonical_metric_id(key)
+                            if not mid or (wanted is not None and mid not in wanted):
+                                continue
+                            fact_key = (str(emp_id), iso, mid)
+                            if fact_key in seen_shop:
+                                continue
+                            val = _spu_rec_metric_value(rec, mid)
+                            if val is None:
+                                continue
+                            seen_shop.add(fact_key)
+                            _spu_append_metric_value(shop_values, mid, iso, val)
+    dept_metrics = payload.get("deptMetrics") if isinstance(payload, dict) else None
     if isinstance(dept_metrics, dict):
         for dept_code, branch in dept_metrics.items():
             code = str(dept_code or "").strip()
             if code not in TERRITORY_CODES or not isinstance(branch, dict):
                 continue
-            bucket: dict[str, dict[str, float]] = {}
+            bucket: dict[str, dict[str, list[float]]] = {}
             facts = branch.get("facts")
             if isinstance(facts, dict):
                 for month, emps in facts.items():
-                    _spu_sum_emp_day_maps(emps, str(month), bucket, wanted)
+                    if not isinstance(emps, dict):
+                        continue
+                    for emp_id, days in emps.items():
+                        if str(emp_id or "") in _SPU_CHANNEL_IDS or not isinstance(days, dict):
+                            continue
+                        for day, rec in days.items():
+                            iso = _spu_day_iso(str(month), day)
+                            if not iso or not isinstance(rec, dict):
+                                continue
+                            for key in rec.keys():
+                                mid = _spu_canonical_metric_id(key)
+                                if not mid or (wanted is not None and mid not in wanted):
+                                    continue
+                                val = _spu_rec_metric_value(rec, mid)
+                                if val is None:
+                                    continue
+                                _spu_append_metric_value(bucket, mid, iso, val)
             entries_root = branch.get("entries")
             if isinstance(entries_root, dict):
                 for month, entries in entries_root.items():
@@ -7468,25 +7875,403 @@ def spu_worktime_overall_by_day(payload: dict) -> dict | None:
                             continue
                         for mk, mv in vals.items():
                             mid = _spu_canonical_metric_id(mk)
-                            if wanted is not None and mid not in wanted:
+                            if not mid or (wanted is not None and mid not in wanted):
                                 continue
                             if mv is None or mv == "":
                                 continue
-                            _spu_add_metric_day(bucket, mid, iso, mv)
-            if code == "warehouse":
-                # Инвентаризация склада — builtin overall id.
-                inv_bucket: dict[str, dict[str, float]] = {}
-                _spu_sum_inventory_results(
-                    branch, "warehouse_metric_inventory_result", inv_bucket
-                )
-                for mid, days in inv_bucket.items():
-                    metrics_out.setdefault(mid, {})
-                    for iso, val in days.items():
-                        metrics_out[mid][iso] = _spu_money(
-                            float(metrics_out[mid].get(iso, 0.0)) + float(val)
-                        )
+                            _spu_append_metric_value(bucket, mid, iso, mv)
             if bucket:
-                dept_out[code] = bucket
+                dept_values[code] = bucket
+    return shop_values, dept_values
+
+
+def _spu_metric_host_map(payload: dict) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in _spu_catalog_items(payload):
+        mid = _spu_canonical_metric_id(item.get("id") or item.get("metric_id"))
+        if mid:
+            out[mid] = _spu_metric_department_id(item)
+    return out
+
+
+def _spu_rebuild_territory_host_metrics(
+    payload: dict,
+    wanted: set[str] | None,
+) -> tuple[dict[str, dict[str, dict[str, float]]], dict[str, dict[str, dict[str, list[float]]]]]:
+    """Итоги territorial-метрик по host каталога, факты из домашнего store автора."""
+    home, _cards, _all = _spu_employee_index(payload)
+    host_of = _spu_metric_host_map(payload)
+    chosen: dict[tuple[str, str, str], tuple[str, float]] = {}
+    dept_metrics = payload.get("deptMetrics") if isinstance(payload, dict) else None
+    if isinstance(dept_metrics, dict):
+        for dept_code, branch in dept_metrics.items():
+            store = str(dept_code or "").strip()
+            if store not in TERRITORY_CODES or not isinstance(branch, dict):
+                continue
+            facts = branch.get("facts")
+            if isinstance(facts, dict):
+                for month, emps in facts.items():
+                    if not isinstance(emps, dict):
+                        continue
+                    for emp_id, days in emps.items():
+                        eid = str(emp_id or "")
+                        if not eid or eid in _SPU_CHANNEL_IDS or not isinstance(days, dict):
+                            continue
+                        for day, rec in days.items():
+                            iso = _spu_day_iso(str(month), day)
+                            if not iso or not isinstance(rec, dict):
+                                continue
+                            for key in rec.keys():
+                                mid = _spu_canonical_metric_id(key)
+                                if not mid or (wanted is not None and mid not in wanted):
+                                    continue
+                                val = _spu_rec_metric_value(rec, mid)
+                                if val is None:
+                                    continue
+                                cell_key = (eid, iso, mid)
+                                prev = chosen.get(cell_key)
+                                home_code = home.get(eid) or store
+                                if prev is None or store == home_code:
+                                    chosen[cell_key] = (store, float(val))
+            entries_root = branch.get("entries")
+            if isinstance(entries_root, dict):
+                for month, entries in entries_root.items():
+                    if not isinstance(entries, list):
+                        continue
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        eid = str(entry.get("employee_id") or "").strip()
+                        iso = _spu_day_iso(str(month), entry.get("day"))
+                        vals = entry.get("values")
+                        if not eid or not iso or not isinstance(vals, dict):
+                            continue
+                        for mk, mv in vals.items():
+                            mid = _spu_canonical_metric_id(mk)
+                            if not mid or (wanted is not None and mid not in wanted):
+                                continue
+                            num = _spu_parse_number(mv)
+                            if num is None:
+                                continue
+                            cell_key = (eid, iso, mid)
+                            if cell_key not in chosen:
+                                chosen[cell_key] = (store, float(num))
+    dept_out: dict[str, dict[str, dict[str, float]]] = {}
+    dept_values: dict[str, dict[str, dict[str, list[float]]]] = {}
+    for (eid, iso, mid), (_store, val) in chosen.items():
+        host = host_of.get(mid) or ""
+        if host not in TERRITORY_CODES:
+            host = home.get(eid) if home.get(eid) in TERRITORY_CODES else _store
+        if host not in TERRITORY_CODES:
+            continue
+        _spu_append_metric_value(dept_values.setdefault(host, {}), mid, iso, val)
+        _spu_add_metric_day(dept_out.setdefault(host, {}), mid, iso, val)
+    return dept_out, dept_values
+
+
+def _spu_iso_month_day(iso: str) -> tuple[str, str] | None:
+    day = str(iso or "")
+    if len(day) < 10:
+        return None
+    return day[:7], str(int(day[8:10]))
+
+
+def _spu_lookup_raw_metric(
+    payload: dict,
+    home_code: str,
+    emp_id: str,
+    iso: str,
+    metric_id: str,
+) -> float | None:
+    mid = _spu_canonical_metric_id(metric_id)
+    parts = _spu_iso_month_day(iso)
+    if not mid or not emp_id or not parts:
+        return None
+    month, day = parts
+    if mid in ("metric_sales", "metric_checks"):
+        shop = payload.get("shopMetrics") if isinstance(payload, dict) else None
+        cashiers = shop.get("cashiers") if isinstance(shop, dict) else None
+        month_map = cashiers.get(month) if isinstance(cashiers, dict) else None
+        rec = None
+        if isinstance(month_map, dict):
+            emp_days = month_map.get(emp_id)
+            rec = emp_days.get(day) if isinstance(emp_days, dict) else None
+        if not isinstance(rec, dict):
+            return None
+        field = "sales" if mid == "metric_sales" else "receipts"
+        return _spu_parse_number(rec.get(field))
+    if home_code == "shop":
+        shop = payload.get("shopMetrics") if isinstance(payload, dict) else None
+        if not isinstance(shop, dict):
+            return None
+        stores = [shop.get("facts")]
+        for cat in ("cashiers", "pickers", "managers"):
+            stores.append(shop.get(cat))
+        for store in stores:
+            month_map = store.get(month) if isinstance(store, dict) else None
+            emp_days = month_map.get(emp_id) if isinstance(month_map, dict) else None
+            rec = emp_days.get(day) if isinstance(emp_days, dict) else None
+            val = _spu_rec_metric_value(rec, mid)
+            if val is not None:
+                return val
+        return None
+    for _iso, val in _spu_home_metric_values(payload, home_code, emp_id, mid):
+        if _iso == iso:
+            return val
+    return None
+
+
+def _spu_auto_calc_op(item: dict | None) -> str:
+    formula = item.get("formula") if isinstance(item, dict) else None
+    if not isinstance(formula, dict):
+        return ""
+    return str(formula.get("op") or "").strip().lower()
+
+
+def _spu_auto_calc_emp_value(
+    payload: dict,
+    item: dict,
+    home_code: str,
+    emp_id: str,
+    iso: str,
+    computed: dict[tuple[str, str, str], float],
+    stack: set[str] | None = None,
+) -> float | None:
+    mid = _spu_canonical_metric_id(item.get("id") or item.get("metric_id"))
+    if not mid:
+        return None
+    cached = computed.get((emp_id, iso, mid))
+    if cached is not None:
+        return cached
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    op = _spu_auto_calc_op(item)
+    stack = set(stack or ())
+    if mid in stack:
+        return None
+    stack.add(mid)
+    catalog = {
+        _spu_canonical_metric_id(it.get("id") or it.get("metric_id")): it
+        for it in _spu_catalog_items(payload)
+    }
+
+    def operand(raw_id: Any) -> float | None:
+        oid = _spu_canonical_metric_id(raw_id)
+        if not oid:
+            return None
+        other = catalog.get(oid)
+        if other and str(other.get("fill_type") or "") == "auto_calc":
+            return _spu_auto_calc_emp_value(
+                payload, other, home_code, emp_id, iso, computed, stack
+            )
+        return _spu_lookup_raw_metric(payload, home_code, emp_id, iso, oid)
+
+    if op == "sum":
+        val = operand(formula.get("left") or formula.get("metric_id"))
+        return 0.0 if val is None else val
+    left = operand(formula.get("left"))
+    right = operand(formula.get("right"))
+    if left is None or right is None:
+        return None
+    if op == "add":
+        return left + right
+    if op == "sub":
+        return left - right
+    if op == "mul":
+        return left * right
+    if op == "div":
+        return None if right == 0 else left / right
+    return None
+
+
+def _spu_fill_auto_calc(
+    payload: dict,
+    wanted: set[str] | None,
+    metrics_out: dict[str, dict[str, float]],
+    dept_out: dict[str, dict[str, dict[str, float]]],
+    shop_values: dict[str, dict[str, list[float]]],
+    dept_values: dict[str, dict[str, dict[str, list[float]]]],
+) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str, str], float]]:
+    home, cards, all_cards = _spu_employee_index(payload)
+    computed: dict[tuple[str, str, str], float] = {}
+    auto_out: dict[str, dict[str, Any]] = {}
+    isos: set[str] = set()
+    for iso_map in shop_values.values():
+        if isinstance(iso_map, dict):
+            isos.update(iso_map.keys())
+    for dept_map in dept_values.values():
+        if not isinstance(dept_map, dict):
+            continue
+        for iso_map in dept_map.values():
+            if isinstance(iso_map, dict):
+                isos.update(iso_map.keys())
+    for mid_map in metrics_out.values():
+        isos.update(mid_map.keys())
+    for dept_map in dept_out.values():
+        for mid_map in dept_map.values():
+            isos.update(mid_map.keys())
+    for item in _spu_catalog_items(payload):
+        if str(item.get("fill_type") or "") != "auto_calc":
+            continue
+        mid = _spu_canonical_metric_id(item.get("id") or item.get("metric_id"))
+        if not mid or (wanted is not None and mid not in wanted):
+            continue
+        op = _spu_auto_calc_op(item)
+        if op not in ("add", "sub", "mul", "div", "sum"):
+            continue
+        host = _spu_metric_department_id(item)
+        people: list[str] = []
+        seen_p: set[str] = set()
+        tabs: set[str] = set()
+        for row in item.get("assignments") or []:
+            if isinstance(row, dict) and str(row.get("department_id") or "") == host:
+                tab = str(row.get("work_tab_id") or "").strip()
+                if tab:
+                    tabs.add(tab)
+        if not tabs:
+            tabs.add("cashiers" if host == "shop" else host)
+        for tab in tabs:
+            for eid in _spu_assignment_people_for_tab(
+                payload, item, host, tab, home, cards, all_cards
+            ):
+                if eid not in seen_p:
+                    seen_p.add(eid)
+                    people.append(eid)
+        day_rows: dict[str, dict[str, float]] = {}
+        formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+        for iso in sorted(isos):
+            left_sum = 0.0
+            right_sum = 0.0
+            value_sum = 0.0
+            any_val = False
+            any_div = False
+            for eid in people:
+                home_code = home.get(eid) or host
+                val = _spu_auto_calc_emp_value(
+                    payload, item, home_code, eid, iso, computed
+                )
+                if val is None:
+                    continue
+                computed[(eid, iso, mid)] = float(val)
+                if host == "shop":
+                    _spu_append_metric_value(shop_values, mid, iso, val)
+                elif host in TERRITORY_CODES:
+                    _spu_append_metric_value(dept_values.setdefault(host, {}), mid, iso, val)
+                value_sum += float(val)
+                any_val = True
+                if op == "div":
+                    left = _spu_lookup_raw_metric(
+                        payload, home_code, eid, iso, formula.get("left")
+                    )
+                    right = _spu_lookup_raw_metric(
+                        payload, home_code, eid, iso, formula.get("right")
+                    )
+                    if left is None or right is None:
+                        continue
+                    left_sum += float(left)
+                    right_sum += float(right)
+                    any_div = True
+            if op == "div":
+                if any_div and right_sum:
+                    day_rows[iso] = {
+                        "value": _spu_money(left_sum / right_sum),
+                        "left": _spu_money(left_sum),
+                        "right": _spu_money(right_sum),
+                    }
+            elif any_val:
+                day_rows[iso] = {"value": _spu_money(value_sum)}
+                if host == "shop":
+                    metrics_out.setdefault(mid, {})[iso] = _spu_money(value_sum)
+                elif host in TERRITORY_CODES:
+                    dept_out.setdefault(host, {}).setdefault(mid, {})[iso] = _spu_money(
+                        value_sum
+                    )
+        if day_rows:
+            auto_out[mid] = {"op": op, "days": day_rows}
+    return auto_out, computed
+
+
+def _spu_build_group_total_values(
+    payload: dict,
+    computed: dict[tuple[str, str, str], float] | None = None,
+) -> dict[str, dict[str, list[float]]]:
+    """metric_id|work_tab_id → iso → [values] без employee_id."""
+    out: dict[str, dict[str, list[float]]] = {}
+    home, cards, all_cards = _spu_employee_index(payload)
+    for item in _spu_catalog_items(payload):
+        mid = _spu_canonical_metric_id(item.get("id") or item.get("metric_id"))
+        if not mid:
+            continue
+        host = _spu_metric_department_id(item)
+        tabs: set[str] = set()
+        for row in item.get("assignments") or []:
+            if isinstance(row, dict) and str(row.get("department_id") or "") == host:
+                tab = str(row.get("work_tab_id") or "").strip()
+                if tab:
+                    tabs.add(tab)
+        if not tabs:
+            continue
+        for tab in tabs:
+            people = _spu_assignment_people_for_tab(
+                payload, item, host, tab, home, cards, all_cards
+            )
+            key = mid + "|" + tab
+            bucket = out.setdefault(key, {})
+            for eid in people:
+                home_code = home.get(eid) or host
+                if home_code not in PAYROLL_DEPT_CODES:
+                    home_code = host
+                for iso, val in _spu_home_metric_values(
+                    payload, home_code, eid, mid, computed
+                ):
+                    bucket.setdefault(iso, []).append(_spu_money(val))
+            if not bucket:
+                out.pop(key, None)
+    return out
+
+
+def spu_worktime_overall_by_day(payload: dict) -> dict | None:
+    """
+    GET-only проекция дневных агрегатов WorkTime для План–факта СПУ.
+    Без сырых employee-day ячеек, без чужих shopMetrics/deptMetrics целиком.
+    Не для SoftSync/OPS.
+    Структура:
+      metrics: metric_id → {YYYY-MM-DD: number}   # магазин / builtins overall
+      deptMetrics: dept → metric_id → {YYYY-MM-DD: number}
+      metricValues / deptMetricValues / groupTotalValues: ряды значений без employee_id
+      timesheet: dept → {YYYY-MM-DD: {ya,hours,...}}
+      staffDirectory: dept → {YYYY-MM-DD: count}
+      headcountFte: dept|"" → {weekEndIso: shareSum}  # зеркало FTE, без round
+    """
+    if not isinstance(payload, dict):
+        return _spu_empty_worktime_projection()
+    wanted = _spu_collect_indicator_metric_ids(payload)
+    metrics_out: dict[str, dict[str, float]] = {}
+    dept_out: dict[str, dict[str, dict[str, float]]] = {}
+
+    shop = payload.get("shopMetrics")
+    if isinstance(shop, dict):
+        # sales/checks — только cashiers + каналы (как cashiers_shop overall), без двойного учёта facts.
+        _spu_sum_shop_cashiers_and_channels(shop, metrics_out)
+        _spu_sum_store_visitors(shop, metrics_out)
+        _spu_sum_inventory_results(shop, "store_metric_inventory_result", metrics_out)
+        wanted_other = set(wanted) - {"metric_sales", "metric_checks", "store_metric_visitors"}
+        _spu_sum_shop_other_metrics(shop, metrics_out, wanted_other)
+
+    dept_metrics = payload.get("deptMetrics")
+    if isinstance(dept_metrics, dict):
+        warehouse = dept_metrics.get("warehouse")
+        if isinstance(warehouse, dict):
+            inv_bucket: dict[str, dict[str, float]] = {}
+            _spu_sum_inventory_results(
+                warehouse, "warehouse_metric_inventory_result", inv_bucket
+            )
+            for mid, days in inv_bucket.items():
+                metrics_out.setdefault(mid, {})
+                for iso, val in days.items():
+                    metrics_out[mid][iso] = _spu_money(
+                        float(metrics_out[mid].get(iso, 0.0)) + float(val)
+                    )
+    dept_out, dept_values_host = _spu_rebuild_territory_host_metrics(payload, wanted)
 
     timesheet = _spu_build_timesheet_day_aggs(payload)
     as_of_dates: set[str] = set()
@@ -7511,11 +8296,19 @@ def spu_worktime_overall_by_day(payload: dict) -> dict | None:
             week_ends.append(wed)
     headcount_fte = _spu_build_headcount_fte_by_week(payload, week_ends)
 
-    if not metrics_out and not dept_out and not timesheet and not staff and not headcount_fte:
-        return None
+    shop_values, _dept_values_raw = _spu_collect_dept_metric_values(payload, wanted)
+    dept_values = dept_values_host
+    auto_calc, computed = _spu_fill_auto_calc(
+        payload, wanted, metrics_out, dept_out, shop_values, dept_values
+    )
+    group_values = _spu_build_group_total_values(payload, computed)
     return {
         "metrics": metrics_out,
         "deptMetrics": dept_out,
+        "metricValues": shop_values,
+        "deptMetricValues": dept_values,
+        "groupTotalValues": group_values,
+        "autoCalc": auto_calc,
         "timesheet": timesheet,
         "staffDirectory": staff,
         "headcountFte": headcount_fte,
@@ -7607,6 +8400,139 @@ def spu_fr_territory_revenue_by_day(payload: dict) -> dict | None:
         if row:
             out[day] = row
     return out or None
+
+
+def _spu_sales_plan_month_rec(root: Any, month: str) -> dict:
+    if not isinstance(root, dict):
+        return {}
+    months = root.get("months")
+    rec = months.get(month) if isinstance(months, dict) else None
+    return rec if isinstance(rec, dict) else {}
+
+
+def _spu_shop_month_sales(payload: dict, month: str) -> float:
+    shop = payload.get("shopMetrics") if isinstance(payload, dict) else None
+    total = 0.0
+    if not isinstance(shop, dict):
+        return 0.0
+    cashiers = shop.get("cashiers")
+    month_map = cashiers.get(month) if isinstance(cashiers, dict) else None
+    if isinstance(month_map, dict):
+        for emp_id, days in month_map.items():
+            if str(emp_id or "") in _SPU_CHANNEL_IDS or not isinstance(days, dict):
+                continue
+            for rec in days.values():
+                if isinstance(rec, dict) and rec.get("sales") not in (None, ""):
+                    total += _spu_money(rec.get("sales"))
+    channels = shop.get("channelValues")
+    ch_month = channels.get(month) if isinstance(channels, dict) else None
+    if isinstance(ch_month, dict):
+        for ch_id, days in ch_month.items():
+            if str(ch_id or "") not in _SPU_CHANNEL_IDS or not isinstance(days, dict):
+                continue
+            for rec in days.values():
+                if isinstance(rec, dict) and rec.get("sales") not in (None, ""):
+                    total += _spu_money(rec.get("sales"))
+    return _spu_money(total)
+
+
+def _spu_is_sales_rep(emp: dict, home_code: str) -> bool:
+    if home_code != "drivers" or not isinstance(emp, dict):
+        return False
+    groups: list[str] = []
+    for key in ("work_group_ids", "work_tab_ids"):
+        raw = emp.get(key)
+        if isinstance(raw, list):
+            groups.extend(str(x or "").strip() for x in raw)
+    for key in ("work_group_id", "primary_work_tab_id", "work_tab_id"):
+        val = str(emp.get(key) or "").strip()
+        if val:
+            groups.append(val)
+    if "sales" in groups:
+        return True
+    pos = str(emp.get("position") or "").replace("  ", " ").strip().lower()
+    return pos == "торговый представитель"
+
+
+def _spu_drivers_month_sales(payload: dict, month: str) -> float:
+    home, cards, _all = _spu_employee_index(payload)
+    rep = payload.get("repSales") if isinstance(payload, dict) else None
+    month_map = rep.get(month) if isinstance(rep, dict) else None
+    total = 0.0
+    for eid, emp in cards.items():
+        if not _spu_is_sales_rep(emp, home.get(eid) or ""):
+            continue
+        rec = month_map.get(eid) if isinstance(month_map, dict) else None
+        if isinstance(rec, dict):
+            total += _spu_money(rec.get("totalSales") or 0)
+    return _spu_money(total)
+
+
+def _spu_sales_plan_view_row(payload: dict, view_id: str, month: str) -> dict[str, float]:
+    if view_id == "shop":
+        rec = _spu_sales_plan_month_rec(payload.get("shopSalesPlan"), month)
+    else:
+        plans = payload.get("deptSalesPlans") if isinstance(payload, dict) else None
+        rec = _spu_sales_plan_month_rec(
+            plans.get(view_id) if isinstance(plans, dict) else None, month
+        )
+    plan = _spu_money(rec.get("plan_sales") or 0)
+    fact_source = str(rec.get("fact_source") or "")
+    if view_id == "shop" and fact_source != "manual":
+        fact = _spu_shop_month_sales(payload, month)
+    elif view_id == "sales" and fact_source != "manual":
+        fact = _spu_drivers_month_sales(payload, month)
+    else:
+        fact = _spu_money(rec.get("manual_fact_sales") or rec.get("fact_value") or 0)
+    cap = _spu_money(rec.get("max_coefficient") or 1)
+    if cap <= 0:
+        cap = 1.0
+    rate = 0.0
+    if plan:
+        rate = min(fact / plan, cap) * 100.0
+    return {"plan": plan, "fact": fact, "rate": _spu_money(rate)}
+
+
+def spu_sales_plan_by_month(payload: dict) -> dict:
+    """
+    GET-only срез плана продаж для зрителей СПУ.
+    Без shopSalesPlan/deptSalesPlans/repSales целиком.
+    """
+    months: set[str] = set()
+    shop = payload.get("shopSalesPlan") if isinstance(payload, dict) else None
+    if isinstance(shop, dict) and isinstance(shop.get("months"), dict):
+        months.update(str(k) for k in shop.get("months").keys())
+    plans = payload.get("deptSalesPlans") if isinstance(payload, dict) else None
+    if isinstance(plans, dict):
+        for root in plans.values():
+            if isinstance(root, dict) and isinstance(root.get("months"), dict):
+                months.update(str(k) for k in root.get("months").keys())
+    shop_metrics = payload.get("shopMetrics") if isinstance(payload, dict) else None
+    if isinstance(shop_metrics, dict):
+        cashiers = shop_metrics.get("cashiers")
+        if isinstance(cashiers, dict):
+            months.update(str(k) for k in cashiers.keys())
+    rep = payload.get("repSales") if isinstance(payload, dict) else None
+    if isinstance(rep, dict):
+        months.update(str(k) for k in rep.keys() if re.match(r"^\d{4}-\d{2}$", str(k)))
+    out: dict[str, dict[str, dict[str, float]]] = {}
+    for month in sorted(m for m in months if re.match(r"^\d{4}-\d{2}$", m)):
+        row: dict[str, dict[str, float]] = {}
+        plan_all = 0.0
+        fact_all = 0.0
+        for view_id in ("shop", "warehouse", "office", "sales"):
+            cell = _spu_sales_plan_view_row(payload, view_id, month)
+            row[view_id] = cell
+            plan_all += float(cell["plan"])
+            fact_all += float(cell["fact"])
+        rate_all = (fact_all / plan_all) * 100.0 if plan_all else 0.0
+        row["all"] = {
+            "plan": _spu_money(plan_all),
+            "fact": _spu_money(fact_all),
+            "rate": _spu_money(rate_all),
+        }
+        out[month] = row
+    return out
 
 
 def ops_public_value(path: str, value: Any) -> Any:
@@ -7994,7 +8920,10 @@ def prepare_put_payload(current: dict, incoming: dict, user: dict) -> tuple[dict
             stored = _preserve_spu_headcount_facts(current, stored)
             stored = _fr_lists_put_apply(stored, fr_plans)
             # Изменения через PUT поднимают record_v — иначе op не увидит конфликт.
-            return sync_record_versions_after_put(current, stored, user), None
+            stored = _strip_spu_get_only_keys(
+                sync_record_versions_after_put(current, stored, user)
+            )
+            return stored, None
         if _staff_put_forbidden(current, incoming, user):
             return None, "forbidden"
         fr_plans, fr_err = _fr_lists_put_plans(
@@ -8011,7 +8940,9 @@ def prepare_put_payload(current: dict, incoming: dict, user: dict) -> tuple[dict
         stored = protect_wt_records_on_put(current, stored, incoming)
         stored = _preserve_spu_headcount_facts(current, stored)
         stored = _fr_lists_put_apply(stored, fr_plans)
-        stored = sync_record_versions_after_put(current, stored, user)
+        stored = _strip_spu_get_only_keys(
+            sync_record_versions_after_put(current, stored, user)
+        )
         return stored, None
     except OrderStrikesPutError as os_err:
         return None, "order_strikes:" + str(os_err.message or os_err)
@@ -8456,8 +9387,8 @@ def filter_state_payload(payload: dict, user: dict) -> dict:
                 payload.get("shopMetricCatalog"), allow_salary, allow_finance
             )
         wt_proj = spu_worktime_overall_by_day(payload)
-        if wt_proj:
-            out["spuWorktimeOverallByDay"] = wt_proj
+        out["spuWorktimeOverallByDay"] = wt_proj or _spu_empty_worktime_projection()
+        out["spuSalesPlanByMonth"] = spu_sales_plan_by_month(payload)
     if user_has_perm(user, "orgStructure", "view") and "orgStructure" in payload:
         out["orgStructure"] = drop_closed_fields(payload.get("orgStructure"), allow_salary, allow_finance)
     if user_has_perm(user, "customerReturns", "view") and "customerReturns" in payload:
@@ -9310,25 +10241,20 @@ def handle_get_state(environ):
         safe["payload"] = strip_secrets(payload_without_server_idempotency(payload))
     else:
         safe["payload"] = filter_state_payload(payload, user)
-    # Админ обходит filter_state_payload — GET-only срезы для СПУ иначе не попадают в ответ.
-    # Если filter уже положил ключ (non-admin), повторно не считаем.
+    # Админ обходит filter_state_payload — GET-only срезы всегда пересчитываем из живых исходных данных.
     out_payload = safe.get("payload")
-    if (
-        isinstance(out_payload, dict)
-        and user_can_open_management(user)
-        and "spuFrTerritoryRevenueByDay" not in out_payload
-    ):
-        fr_rev = spu_fr_territory_revenue_by_day(payload)
-        if fr_rev:
-            out_payload["spuFrTerritoryRevenueByDay"] = fr_rev
-    if (
-        isinstance(out_payload, dict)
-        and user_can_receive_spu_read_model(user)
-        and "spuWorktimeOverallByDay" not in out_payload
-    ):
-        wt_proj = spu_worktime_overall_by_day(payload)
-        if wt_proj:
-            out_payload["spuWorktimeOverallByDay"] = wt_proj
+    if isinstance(out_payload, dict) and is_app_admin(user):
+        _strip_spu_get_only_keys(out_payload)
+        if user_can_open_management(user):
+            fr_rev = spu_fr_territory_revenue_by_day(payload)
+            if fr_rev:
+                out_payload["spuFrTerritoryRevenueByDay"] = fr_rev
+        if user_can_receive_spu_read_model(user):
+            wt_proj = spu_worktime_overall_by_day(payload)
+            out_payload["spuWorktimeOverallByDay"] = (
+                wt_proj or _spu_empty_worktime_projection()
+            )
+            out_payload["spuSalesPlanByMonth"] = spu_sales_plan_by_month(payload)
     return json_bytes(safe)
 
 
