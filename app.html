@@ -65659,6 +65659,9 @@ function crNormalizeItem(it, store) {
     if (it.found_at_client == null) it.found_at_client = false;
     if (it.found_at_client_at == null) it.found_at_client_at = "";
     if (it.found_at_client_by_user_id == null) it.found_at_client_by_user_id = "";
+    if (it.found_at_warehouse == null) it.found_at_warehouse = false;
+    if (it.found_at_warehouse_at == null) it.found_at_warehouse_at = "";
+    if (it.found_at_warehouse_by_user_id == null) it.found_at_warehouse_by_user_id = "";
     if (it.rebilled_date == null) it.rebilled_date = it.rebilled_at ? String(it.rebilled_at).slice(0, 10) : "";
     if (it.given_date == null) it.given_date = it.return_to_client_date || (it.given_at ? String(it.given_at).slice(0, 10) : "");
     if (it.adjustment_id == null) it.adjustment_id = "";
@@ -65683,7 +65686,7 @@ function crNormalizeItem(it, store) {
         it.completed_by_user_id = it.given_by_user_id || it.rebilled_by_user_id || it.charged_by_user_id || "";
     }
     if (it.completed == null) {
-        it.completed = !!(it.charged_to_driver || it.given_to_client || it.rebilled);
+        it.completed = !!(it.charged_to_driver || it.given_to_client || it.rebilled || it.found_at_warehouse);
     }
     if (!Array.isArray(it.history)) it.history = [];
     if (it.is_deleted == null) it.is_deleted = false;
@@ -65944,7 +65947,7 @@ function crItemsInQueue(queueId) {
     if (queueId === "rebill") return crMergeByReturnId(byDisplay, crRebillJournal());
     if (queueId === "driver") {
         return crMergeByReturnId(byDisplay, crDriverJournal()).filter(function (it) {
-            return !it.found_at_client;
+            return !it.found_at_client && !it.found_at_warehouse;
         });
     }
     if (queueId === "video") {
@@ -66123,10 +66126,12 @@ function crInferLegacyStage(it) {
     if (it.recount_result === "give") return it.given_to_client ? "closed" : "give";
     if (it.recount_result === "rebill") return it.rebilled ? "closed" : "rebill";
     if (it.recount_result === "refuse") return "closed";
-    if (it.charged_to_driver || it.found_at_client) return "closed";
-    if (crIsDriverAdj(it) || it.recount_result === "driver") return "driver";
+    if (it.charged_to_driver || it.found_at_client || it.found_at_warehouse) return "closed";
+    if (it.recount_result === "driver") return "driver";
     if (crIsRecountAdj(it) && (!it.recount_result || it.recount_result === "pending")) return "recount";
     if (it.completed) return "closed";
+    const fromReason = crCreateStageForItem(it);
+    if (fromReason) return fromReason;
     return "recount";
 }
 
@@ -66147,7 +66152,7 @@ function crStageOpen(it) {
     if (st === "closed" || st === "extra" || st === "hold") return false;
     if (st === "give") return !it.given_to_client;
     if (st === "rebill") return !it.rebilled;
-    if (st === "driver") return !it.charged_to_driver && !it.found_at_client;
+    if (st === "driver") return !it.charged_to_driver && !it.found_at_client && !it.found_at_warehouse;
     return true;
 }
 
@@ -66252,12 +66257,18 @@ function crIsRecountAdj(it) {
 
 function crIsDriverCase(it) {
     if (!it) return false;
-    if (it.found_at_client) return false;
+    if (it.found_at_client || it.found_at_warehouse) return false;
     if (crProcessStage(it) === "driver") return true;
     if (it.charged_to_driver) return true;
     if (it.recount_result === "driver" && crProcessStage(it) !== "video") return true;
-    if (crIsExtraAdj(it)) return false;
-    if (crIsDriverAdj(it) && crProcessStage(it) !== "video" && crProcessStage(it) !== "recount" && crProcessStage(it) !== "give" && crProcessStage(it) !== "rebill") return true;
+    return false;
+}
+
+function crShowsDriverCheck(it) {
+    if (!it || it.found_at_client || it.found_at_warehouse) return false;
+    if (it.charged_to_driver) return true;
+    if (crProcessStage(it) === "driver") return true;
+    if (it.recount_result === "driver" && crProcessStage(it) !== "video") return true;
     return false;
 }
 
@@ -66268,7 +66279,7 @@ function crActiveQueue(it) {
     const st = crProcessStage(it);
     if (qid === "give" && it.given_to_client) return "";
     if (qid === "rebill" && it.rebilled) return "";
-    if (qid === "driver" && st === "driver" && (it.charged_to_driver || it.found_at_client)) return "";
+    if (qid === "driver" && st === "driver" && (it.charged_to_driver || it.found_at_client || it.found_at_warehouse)) return "";
     const kind = crStageKind(st);
     if (kind === "closed" || kind === "hold") return "";
     return qid;
@@ -66277,6 +66288,7 @@ function crActiveQueue(it) {
 function crStatusText(it) {
     if (crIsExtraAdj(it) || crProcessStage(it) === "extra") return { cls: "adj", text: "Лишний товар" };
     if (it.recount_result === "refuse") return { cls: "adj", text: "Отказ" };
+    if (it.found_at_warehouse) return { cls: "done", text: "Товар найден на складе" };
     if (it.found_at_client) return { cls: "done", text: "Нашли у клиента" };
     if (it.charged_to_driver) return { cls: "done", text: "Пробито на водителя" };
     if (it.given_to_client) return { cls: "done", text: "Отдано клиенту" };
@@ -66627,7 +66639,7 @@ function crDriverJournalView() {
         return crFiltered().filter(function (it) { return !!it.found_at_client; });
     }
     const list = crItemsInQueue("driver");
-    if (v === "open") return list.filter(function (it) { return !it.charged_to_driver && !it.found_at_client; });
+    if (v === "open") return list.filter(function (it) { return !it.charged_to_driver && !it.found_at_client && !it.found_at_warehouse; });
     if (v === "charged") return list.filter(function (it) { return !!it.charged_to_driver; });
     return list;
 }
@@ -67436,7 +67448,11 @@ function crRenderAllTable(list) {
             + "<td>" + crPickerSelect(it) + "</td>"
             + '<td class="cr-wrap-text">' + escapeHtml(it.comment) + "</td>"
             + "<td>" + escapeHtml(crFmtDate(it.return_to_client_date)) + "</td>"
-            + "<td>" + (crIsDriverAdj(it) ? crDriverCheck(it, crCanAct("driver")) : crPill(st.cls, st.text)) + "</td>"
+            + "<td>" + (it.found_at_warehouse
+                ? (crPill(st.cls, st.text) + (crCanAct("driver")
+                    ? ' <label class="cr-check-lab">На складе<button type="button" class="cr-check on" onclick="crToggleFoundWarehouse(\'' + it.return_id + '\',false)">✓</button></label>'
+                    : ""))
+                : (crShowsDriverCheck(it) ? crDriverCheck(it, crCanAct("driver")) : crPill(st.cls, st.text))) + "</td>"
             + "<td>" + escapeHtml(crQueueName(crItemDisplayQueueId(it)) || "—") + "</td>"
             + "<td>" + escapeHtml(crStageName(crProcessStage(it)) || "—") + "</td>"
             + '<td class="cr-act">'
@@ -67527,10 +67543,11 @@ function crRenderQueueTable(tab, list) {
                 + "<td>" + crForwardSelect(it, can) + "</td></tr>";
         });
     } else if (tab === "driver") {
-        cols = "<th>Дата</th><th>Водитель</th><th>№ авто</th><th>Клиент</th><th>Товар</th><th>Этап</th><th>Кол-во</th><th>Сумма</th><th>№ заявки</th><th>Причина</th><th>Комментарий</th><th>Пробито</th><th>Товар нашли у клиента</th><th>Что дальше</th>";
+        cols = "<th>Дата</th><th>Водитель</th><th>№ авто</th><th>Клиент</th><th>Товар</th><th>Этап</th><th>Кол-во</th><th>Сумма</th><th>№ заявки</th><th>Причина</th><th>Комментарий</th><th>Пробито</th><th>Товар нашли у клиента</th><th>Товар нашли на складе</th><th>Что дальше</th>";
         list.forEach(function (it) {
             const found = !!it.found_at_client;
-            body += '<tr class="cr-row-driver' + (it.charged_to_driver || found ? " cr-hist" : "") + '"><td>' + escapeHtml(crFmtDate(it.date)) + "</td><td>"
+            const foundWh = !!it.found_at_warehouse;
+            body += '<tr class="cr-row-driver' + (it.charged_to_driver || found || foundWh ? " cr-hist" : "") + '"><td>' + escapeHtml(crFmtDate(it.date)) + "</td><td>"
                 + escapeHtml(crEmpName(it.driver_employee_id) || "—")
                 + "</td><td>" + escapeHtml(crVehiclePlate(it.vehicle_id))
                 + '</td><td class="cr-wrap-text">' + escapeHtml(it.client_name)
@@ -67544,6 +67561,9 @@ function crRenderQueueTable(tab, list) {
                 + '</td><td><label class="cr-check-lab">Нашли у клиента<button type="button" class="cr-check' + (found ? " on" : "") + '"'
                 + (can ? ' onclick="crToggleFoundClient(\'' + it.return_id + '\',' + (found ? "false" : "true") + ')"' : " disabled") + ">"
                 + (found ? "✓" : "") + "</button></label></td>"
+                + '<td><label class="cr-check-lab">На складе<button type="button" class="cr-check' + (foundWh ? " on" : "") + '"'
+                + (can ? ' onclick="crToggleFoundWarehouse(\'' + it.return_id + '\',' + (foundWh ? "false" : "true") + ')"' : " disabled") + ">"
+                + (foundWh ? "✓" : "") + "</button></label></td>"
                 + "<td>" + crForwardSelect(it, can) + "</td></tr>";
         });
     } else {
@@ -67609,7 +67629,8 @@ function crErrorKind(it) {
     const reasonName = crReasonName(crItemReasonId(it)) || "";
     const adjName = crAdjName(crItemAdjEditId(it)) || "";
     const typeLabel = reasonName || adjName || crAdjName(it.adjustment_id) || "";
-    if (res === "driver" || crIsDriverAdj(it) || it.charged_to_driver) {
+    if (it.found_at_warehouse) return null;
+    if (res === "driver" || it.charged_to_driver || crProcessStage(it) === "driver") {
         return {
             role: "driver",
             employee_id: it.driver_employee_id || "",
@@ -69363,7 +69384,7 @@ function crReadCashier() {
 
 function crRefreshCompleted(it) {
     it.completed = !!(it.given_to_client || it.rebilled || it.charged_to_driver || it.found_at_client
-        || it.recount_result === "refuse" || it.process_stage === "closed");
+        || it.found_at_warehouse || it.recount_result === "refuse" || it.process_stage === "closed");
     if (it.completed && !it.completed_at) {
         const stamp = { now: new Date().toISOString(), uid: currentAuthUserId() || "" };
         it.completed_at = stamp.now;
@@ -69644,6 +69665,60 @@ function crToggleFoundClient(id, on) {
     crPersistAfterLocalEdit(okMsg);
 }
 
+function crToggleFoundWarehouse(id, on) {
+    const it = crFind(id);
+    if (!it || !crCanAct("driver")) return;
+    let okMsg = "";
+    if (on) {
+        if (it.charged_to_driver) {
+            toast("Сначала проверьте операцию в 1С и снимите «Пробито». Отметку «Пробито» автоматически не снимаем.", "error");
+            return;
+        }
+        if (it.found_at_client) {
+            toast("Сначала снимите «Товар нашли у клиента», затем отметьте склад.", "error");
+            return;
+        }
+        const fromStage = crProcessStage(it);
+        const now = new Date().toISOString();
+        const uid = currentAuthUserId() || "";
+        it.found_at_warehouse = true;
+        it.found_at_warehouse_at = now;
+        it.found_at_warehouse_by_user_id = uid;
+        crPushHistory(it, "found_at_warehouse", "Товар найден на складе");
+        if (fromStage !== "closed") {
+            if (crMoveToStage(it, "closed")) {
+                crPushHistory(it, "stage", crStageName(fromStage) + " → " + crStageName(it.process_stage), {
+                    return_id: it.return_id,
+                    stage_from: fromStage,
+                    stage_to: it.process_stage
+                });
+            }
+        } else {
+            it.stage_status = "done";
+        }
+        crRefreshCompleted(it);
+        okMsg = "Отмечено: товар найден на складе. Обработка завершена.";
+    } else {
+        const fromStage = crProcessStage(it);
+        it.found_at_warehouse = false;
+        it.found_at_warehouse_at = "";
+        it.found_at_warehouse_by_user_id = "";
+        crPushHistory(it, "unfound_at_warehouse", "");
+        if ((fromStage === "closed" || fromStage === "rebill") && !it.charged_to_driver && !it.found_at_client) {
+            if (crMoveToStage(it, "driver")) {
+                crPushHistory(it, "stage", crStageName(fromStage) + " → " + crStageName(it.process_stage), {
+                    return_id: it.return_id,
+                    stage_from: fromStage,
+                    stage_to: it.process_stage
+                });
+            }
+        }
+        crRefreshCompleted(it);
+        okMsg = "Снято: товар найден на складе. Позиция возвращена в «На водителя».";
+    }
+    crPersistAfterLocalEdit(okMsg);
+}
+
 function crMarkDriver(id) {
     crToggleDriver(id, true);
 }
@@ -69852,6 +69927,14 @@ function verifyCrSignedFinance() {
     const chargedCase = { return_id: "ret_charged_case", process_stage: "driver", charged_to_driver: true, found_at_client: false };
     if (!crIsDriverCase(chargedCase)) {
         console.warn("charged_to_driver должен оставаться driver-case");
+    }
+    const closedDriverCode = { return_id: "ret_closed_unload", process_stage: "closed", reason_id: "rsn_driver_unload", charged_to_driver: false, found_at_client: false };
+    if (crIsDriverCase(closedDriverCode)) {
+        console.warn("Закрытая позиция не должна попадать на водителя только из-за кода причины");
+    }
+    const warehouseCase = { return_id: "ret_wh_case", process_stage: "closed", found_at_warehouse: true, charged_to_driver: false };
+    if (crIsDriverCase(warehouseCase)) {
+        console.warn("found_at_warehouse не должен удерживать позицию как driver-case");
     }
 }
 

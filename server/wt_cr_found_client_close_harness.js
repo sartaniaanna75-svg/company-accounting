@@ -83,7 +83,7 @@ function crItemDisplayQueueId(it) {
 
 function crIsDriverCase(it) {
   if (!it) return false;
-  if (it.found_at_client) return false;
+  if (it.found_at_client || it.found_at_warehouse) return false;
   if (crProcessStage(it) === "driver") return true;
   if (it.charged_to_driver) return true;
   if (it.recount_result === "driver" && crProcessStage(it) !== "video") return true;
@@ -101,7 +101,7 @@ function crPushHistory(it, action, detail, extra) {
 
 function crRefreshCompleted(it) {
   it.completed = !!(it.given_to_client || it.rebilled || it.charged_to_driver || it.found_at_client
-    || it.recount_result === "refuse" || it.process_stage === "closed");
+    || it.found_at_warehouse || it.recount_result === "refuse" || it.process_stage === "closed");
 }
 
 function crStampComplete() {
@@ -110,8 +110,9 @@ function crStampComplete() {
 
 function crErrorKind(it) {
   if (!it || it.is_deleted) return null;
+  if (it.found_at_warehouse) return null;
   const res = it.recount_result || "";
-  if (res === "driver" || it.charged_to_driver) {
+  if (res === "driver" || it.charged_to_driver || (it.process_stage === "driver" && !it.found_at_client)) {
     return { role: "driver", type: "driver" };
   }
   return null;
@@ -128,6 +129,9 @@ function makeItem(overrides) {
     found_at_client: false,
     found_at_client_at: "",
     found_at_client_by_user_id: "",
+    found_at_warehouse: false,
+    found_at_warehouse_at: "",
+    found_at_warehouse_by_user_id: "",
     rebilled: false,
     rebilled_at: "",
     rebilled_by_user_id: "",
@@ -154,7 +158,7 @@ function driverQueueItems(all) {
   const out = [];
   function add(it) {
     if (!it || it.is_deleted || seen[it.return_id]) return;
-    if (it.found_at_client) return;
+    if (it.found_at_client || it.found_at_warehouse) return;
     seen[it.return_id] = true;
     out.push(it);
   }
@@ -428,6 +432,92 @@ function applyRebillDone(it, on) {
   const give = makeItem({ return_id: "g", process_stage: "give", recount_result: "give", found_at_client: false });
   assert(crItemDisplayQueueId(give) === "give", "10: give queue");
   assert(driverQueueItems([give]).length === 0 && rebillQueueItems([give]).length === 0, "10: not driver/rebill");
+}
+
+function applyWarehouseToggle(it, on) {
+  if (on) {
+    if (it.charged_to_driver) return false;
+    if (it.found_at_client) return false;
+    const fromStage = crProcessStage(it);
+    it.found_at_warehouse = true;
+    it.found_at_warehouse_at = "2026-05-01T12:00:00.000Z";
+    it.found_at_warehouse_by_user_id = "u1";
+    crPushHistory(it, "found_at_warehouse", "Товар найден на складе");
+    if (fromStage !== "closed") crMoveToStage(it, "closed");
+    else it.stage_status = "done";
+    crRefreshCompleted(it);
+    return true;
+  }
+  const fromStage = crProcessStage(it);
+  it.found_at_warehouse = false;
+  it.found_at_warehouse_at = "";
+  it.found_at_warehouse_by_user_id = "";
+  crPushHistory(it, "unfound_at_warehouse", "");
+  if ((fromStage === "closed" || fromStage === "rebill") && !it.charged_to_driver && !it.found_at_client) {
+    crMoveToStage(it, "driver");
+  }
+  crRefreshCompleted(it);
+  return true;
+}
+
+/* 11) Нашли на складе → closed, out of driver, in all, not driver error */
+{
+  const it = makeItem({ return_id: "ret_wh" });
+  applyWarehouseToggle(it, true);
+  assert(it.found_at_warehouse === true, "11: warehouse flag");
+  assert(it.process_stage === "closed" && it.stage_status === "done", "11: closed");
+  assert(it.completed === true, "11: completed");
+  assert(driverQueueItems([it]).length === 0, "11: out of driver");
+  assert(inAllJournal([it], "ret_wh"), "11: in all journal");
+  assert(!crErrorKind(it), "11: not driver error");
+  assert(it.charged_to_driver === false, "11: charged untouched");
+}
+
+/* 12) Пробито + склад: не снимать Пробито автоматически */
+{
+  const it = makeItem({ return_id: "ret_wh_charged" });
+  applyChargedToggle(it, true);
+  const snap = JSON.stringify(it);
+  assert(applyWarehouseToggle(it, true) === false, "12: warehouse blocked while charged");
+  assert(JSON.stringify(it) === snap, "12: no mutation");
+  assert(it.charged_to_driver === true && it.found_at_warehouse === false, "12: charged kept");
+  assert(driverQueueItems([it]).length === 1, "12: stays in driver");
+}
+
+/* 13) Закрытая водительская причина не держится во вкладке по коду */
+{
+  const closedUnload = makeItem({
+    return_id: "ret_closed_unload",
+    process_stage: "closed",
+    stage_status: "done",
+    recount_result: "",
+    reason_id: "rsn_driver_unload"
+  });
+  assert(!crIsDriverCase(closedUnload), "13: closed unload is not driver-case");
+  assert(driverQueueItems([closedUnload]).length === 0, "13: closed unload out of driver tab");
+}
+
+/* 14) Ручная передача на водителя сохраняется */
+{
+  const manual = makeItem({
+    return_id: "ret_manual",
+    process_stage: "driver",
+    recount_result: "driver",
+    reason_id: "rsn_none"
+  });
+  assert(crIsDriverCase(manual), "14: manual driver case");
+  assert(driverQueueItems([manual]).length === 1, "14: manual stays in driver");
+  assert(!!crErrorKind(manual), "14: manual counts as driver error");
+}
+
+/* 15) Снятие складской отметки возвращает в «На водителя» из общего журнала */
+{
+  const it = makeItem({ return_id: "ret_unwh" });
+  applyWarehouseToggle(it, true);
+  applyWarehouseToggle(it, false);
+  assert(it.found_at_warehouse === false, "15: warehouse cleared");
+  assert(it.process_stage === "driver", "15: back to driver");
+  assert(driverQueueItems([it]).length === 1, "15: back in driver tab");
 }
 
 console.log("OK wt_cr_found_client_close_harness");
