@@ -9901,6 +9901,35 @@ function userMetricWriteDeptCodes(user) {
     return out;
 }
 
+function userOnTerritoryMetricsSide(user) {
+    const raw = typeof userAccessDeptCodes === "function" ? userAccessDeptCodes(user) : [];
+    if (raw.indexOf("territoryMetrics") !== -1) return true;
+    const terr = (typeof TERRITORY_DEPT_CODES !== "undefined" && TERRITORY_DEPT_CODES)
+        ? TERRITORY_DEPT_CODES
+        : ["office", "warehouse", "drivers"];
+    return terr.some(function (code) { return raw.indexOf(code) !== -1; });
+}
+
+function userHasMetricInputEdit(user) {
+    if (!user || user.is_active === false) return false;
+    if (user.role === "admin" || user.legacy_role === "admin") return true;
+    const p = user.permissions || {};
+    return permRank(p.metricsInput) >= permRank("edit") || permRank(p.metrics) >= permRank("edit");
+}
+
+/** Заполнение метрик Территории: metricsInput edit открывает office|warehouse|drivers. Справочник не расширяет. */
+function userMetricInputDeptCodes(user) {
+    const out = userMetricWriteDeptCodes(user);
+    if (!userOnTerritoryMetricsSide(user) || !userHasMetricInputEdit(user)) return out;
+    const terr = (typeof TERRITORY_DEPT_CODES !== "undefined" && TERRITORY_DEPT_CODES)
+        ? TERRITORY_DEPT_CODES
+        : ["office", "warehouse", "drivers"];
+    terr.forEach(function (code) {
+        if (out.indexOf(code) === -1) out.push(code);
+    });
+    return out;
+}
+
 /** Метрику/назначения можно писать только в своих подразделениях (admin — всегда). */
 function metricCatalogItemWriteAllowed(item) {
     if (typeof isAppAdmin === "function" && isAppAdmin()) return true;
@@ -12293,12 +12322,13 @@ const STAFF_METRIC_CATEGORY_STORE_KEYS = ["cashiers", "pickers", "managers"];
 const STAFF_METRIC_INPUT_KEYS = [
     "facts", "channelValues", "store", "channels", "recountResponsible", "inventoryResults", "inventoryComments", "dayRoles", "entries"
 ].concat(STAFF_METRIC_CATEGORY_STORE_KEYS);
+const STAFF_METRIC_MEMBERSHIP_INPUT_KEYS = ["recountResponsible", "inventoryResults", "inventoryComments"];
 const STAFF_METRIC_SETUP_KEYS = ["workAccess", "extraAccess"];
 const STAFF_FINANCE_DATA_KEYS = [
     "operations", "money_transits", "openings", "day_closings", "period_states", "audit", "import_batches", "formulas"
 ];
 
-function staffMetricSlice(root, metricInput, metricSetup) {
+function staffMetricSlice(root, metricInput, metricSetup, allowMembershipInput) {
     if (!root || typeof root !== "object") return null;
     const out = {};
     let any = false;
@@ -12309,7 +12339,15 @@ function staffMetricSlice(root, metricInput, metricSetup) {
             any = true;
         });
     }
-    if (metricInput) take(STAFF_METRIC_INPUT_KEYS);
+    if (metricInput) {
+        take(STAFF_METRIC_INPUT_KEYS);
+        if (allowMembershipInput === false) {
+            STAFF_METRIC_MEMBERSHIP_INPUT_KEYS.forEach(function (key) {
+                delete out[key];
+            });
+            any = Object.keys(out).length > 0;
+        }
+    }
     if (metricSetup) take(STAFF_METRIC_SETUP_KEYS);
     return any ? out : null;
 }
@@ -12360,13 +12398,21 @@ function buildStaffPutPayload() {
     if (metricInput || metricSetup) {
         const metricSlice = staffMetricSlice(appData && appData.shopMetrics, metricInput, metricSetup);
         if (codes.indexOf("shop") !== -1 && metricSlice) out.shopMetrics = metricSlice;
-        const metricCodes = typeof userMetricWriteDeptCodes === "function"
+        const inputCodes = (metricInput && typeof userMetricInputDeptCodes === "function")
+            ? userMetricInputDeptCodes(u)
+            : [];
+        const setupCodes = (metricSetup && typeof userMetricWriteDeptCodes === "function")
             ? userMetricWriteDeptCodes(u)
-            : codes;
+            : [];
         const territory = {};
         TERRITORY_DEPT_CODES.forEach(function (code) {
-            if (metricCodes.indexOf(code) === -1 || !appData.deptMetrics || !appData.deptMetrics[code]) return;
-            const branch = staffMetricSlice(appData.deptMetrics[code], metricInput, metricSetup);
+            if (!appData.deptMetrics || !appData.deptMetrics[code]) return;
+            const takeInput = metricInput && inputCodes.indexOf(code) !== -1;
+            const takeSetup = metricSetup && setupCodes.indexOf(code) !== -1;
+            if (!takeInput && !takeSetup) return;
+            const memberCodes = typeof userMetricWriteDeptCodes === "function" ? userMetricWriteDeptCodes(u) : [];
+            const allowMembershipInput = memberCodes.indexOf(code) !== -1;
+            const branch = staffMetricSlice(appData.deptMetrics[code], takeInput, takeSetup, allowMembershipInput);
             if (branch) territory[code] = branch;
         });
         if (Object.keys(territory).length) out.deptMetrics = territory;
@@ -24749,8 +24795,8 @@ function canSaveShopMetricFactsFor(employeeId) {
     const home = employeeId ? employeeHomeDeptCode(employeeId) : "shop";
     const dept = home || "shop";
     if (dept === "shop") return userCanAccessDept(u, "shop");
-    const writeCodes = typeof userMetricWriteDeptCodes === "function"
-        ? userMetricWriteDeptCodes(u)
+    const writeCodes = typeof userMetricInputDeptCodes === "function"
+        ? userMetricInputDeptCodes(u)
         : [];
     return writeCodes.indexOf(dept) !== -1;
 }
@@ -41093,6 +41139,7 @@ function clearDeptMetricDayIfEmpty(deptCode, employeeId, day) {
 }
 
 function setDeptMetricValue(deptCode, employeeId, day, metricId, raw, submetricId) {
+    if (typeof canEnterShopMetricFacts === "function" && !canEnterShopMetricFacts()) return;
     const parsed = parseMetricFactKey(metricId, submetricId);
     if (deptTimesheetLockLabel(deptCode, employeeId, day)
         && !salesOptCoverAllowsMetricInput(deptCode, employeeId, day, parsed.metricId)) {
@@ -41131,6 +41178,7 @@ function setDeptMetricValue(deptCode, employeeId, day, metricId, raw, submetricI
 }
 
 function setDeptMetricCheck(deptCode, employeeId, day, metricId, mark, submetricId) {
+    if (typeof canEnterShopMetricFacts === "function" && !canEnterShopMetricFacts()) return;
     const parsed = parseMetricFactKey(metricId, submetricId);
     if (deptTimesheetLockLabel(deptCode, employeeId, day)
         && !salesOptCoverAllowsMetricInput(deptCode, employeeId, day, parsed.metricId)) {
@@ -41172,7 +41220,8 @@ function deptMetricInputHtml(deptCode, employeeId, day, field) {
         return '<span class="metrics-dayoff" title="По табелю">' + escapeHtml(lock) + "</span>";
     }
     const it = shopMetricCatalogById(field.metricId);
-    const canEdit = !!(it && it.active !== false);
+    const canEdit = !!(it && it.active !== false)
+        && (typeof canEnterShopMetricFacts !== "function" || canEnterShopMetricFacts());
     const sid = field.submetricId || "";
     const sidArg = sid ? ",'" + sid + "'" : ",''";
     if (field.autoCalc || (it && it.fill_type === "auto_calc")) {

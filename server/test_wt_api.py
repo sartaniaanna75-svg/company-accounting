@@ -608,7 +608,7 @@ class StoreApiTests(unittest.TestCase):
         self.assertNotIn("shopMetrics", data["payload"])
         self.assertIn("deptMetrics", data["payload"])
         self.assertIn("warehouse", data["payload"]["deptMetrics"])
-        self.assertNotIn("office", data["payload"]["deptMetrics"])
+        self.assertIn("office", data["payload"]["deptMetrics"])
         self.assertNotIn("1500", raw)
         self.assertNotIn("Касса", raw)
         self.assertNotIn("financeRec", data["payload"])
@@ -15673,7 +15673,7 @@ class WtSpuWorktimeOverallProjectionTests(unittest.TestCase):
         self.assertNotIn("shopMetrics", filtered)
         self.assertIn("deptMetrics", filtered)
         self.assertIn("drivers", filtered["deptMetrics"])
-        self.assertNotIn("office", filtered.get("deptMetrics") or {})
+        self.assertIn("office", filtered.get("deptMetrics") or {})
         self.assertIn("spuWorktimeOverallByDay", filtered)
         self.assertEqual(
             filtered["spuWorktimeOverallByDay"]["metrics"]["metric_sales"]["2026-11-12"],
@@ -15868,9 +15868,9 @@ class WtSpuCompanyWideReadModelTests(unittest.TestCase):
             },
         }
         filtered = wt_api.filter_state_payload(self._payload(), user)
-        self.assertNotIn("office", filtered.get("deptMetrics") or {})
+        self.assertIn("office", filtered.get("deptMetrics") or {})
         self.assertIn("warehouse", filtered.get("deptMetrics") or {})
-        self.assertNotIn("office", [w.get("code") for w in filtered.get("workspaces") or []])
+        self.assertIn("office", [w.get("code") for w in filtered.get("workspaces") or []])
         proj = filtered["spuWorktimeOverallByDay"]
         vals = proj["groupTotalValues"]["metric_custom_037_tq74r|cashiers"]["2026-11-26"]
         self.assertEqual(sorted(vals), [42.0, 78.0])
@@ -15878,6 +15878,22 @@ class WtSpuCompanyWideReadModelTests(unittest.TestCase):
         self.assertEqual(filtered["spuSalesPlanByMonth"]["2026-11"]["shop"]["plan"], 1000)
         self.assertNotIn("shopSalesPlan", filtered)
         self.assertNotIn("repSales", filtered)
+
+    def test_warehouse_spu_without_metrics_input_keeps_office_raw_closed(self):
+        user = {
+            "user_id": "u_lera_spu_only",
+            "role": "user",
+            "is_active": True,
+            "departments": ["warehouse", "drivers", "spu"],
+            "permissions": {"managementIndicators": "view"},
+        }
+        filtered = wt_api.filter_state_payload(self._payload(), user)
+        self.assertNotIn("office", filtered.get("deptMetrics") or {})
+        self.assertNotIn("deptMetrics", filtered)
+        self.assertNotIn("office", [w.get("code") for w in filtered.get("workspaces") or []])
+        proj = filtered["spuWorktimeOverallByDay"]
+        vals = proj["groupTotalValues"]["metric_custom_037_tq74r|cashiers"]["2026-11-26"]
+        self.assertEqual(sorted(vals), [42.0, 78.0])
 
     def test_shop_and_warehouse_spu_users_see_same_projection(self):
         payload = self._payload()
@@ -17770,15 +17786,24 @@ class WtTerritoryMetricsAccessTests(unittest.TestCase):
         payload = data.get("payload") or {}
         dept_metrics = payload.get("deptMetrics") or {}
         self.assertIn("warehouse", dept_metrics)
-        self.assertNotIn("office", dept_metrics)
+        self.assertIn("office", dept_metrics)
+        self.assertIn("drivers", dept_metrics)
         workspaces = {str(w.get("code")): w for w in (payload.get("workspaces") or []) if isinstance(w, dict)}
         self.assertIn("warehouse", workspaces)
-        self.assertNotIn("office", workspaces)
+        self.assertIn("office", workspaces)
+        self.assertIn("drivers", workspaces)
         self.assertNotIn("shop", workspaces)
         rec = ((((workspaces["warehouse"].get("timesheet") or {}).get("2026-10") or {}).get("e_wh") or {}).get("1") or {})
         self.assertEqual(rec.get("status"), "Я")
         self.assertEqual(rec.get("hours"), 8)
         self.assertIn("lateMinutes", rec)
+        office_emps = workspaces["office"].get("employees") or []
+        self.assertTrue(office_emps)
+        self.assertNotIn("rate", office_emps[0])
+        office_day = ((((workspaces["office"].get("timesheet") or {}).get("2026-10") or {}).get("e_off") or {}).get("1"))
+        self.assertEqual(office_day, {"status": "Я"})
+        self.assertNotIn("deptRevisions", payload)
+        self.assertNotIn("salary", payload)
 
     def test_hub_returns_only_with_existing_perm(self):
         cookie, _ = self.login("usr_tm_hub_ret", "6104")
@@ -17828,6 +17853,207 @@ class WtTerritoryMetricsAccessTests(unittest.TestCase):
         self.assertNotIn("hours", dumped)
         self.assertNotIn("lateMinutes", dumped)
 
+    def test_warehouse_input_writes_office_home_facts_not_setup_or_timesheet(self):
+        self.store["payload"]["deptMetrics"]["office"] = {"facts": {}}
+        cookie, _ = self.login("usr_wh", "2222")
+        st, data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.office.facts.2026-11.e_off.2.m_wh",
+                    "expected_v": 0,
+                    "value": 15,
+                }
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("200"), data)
+        self.assertEqual(
+            self.store["payload"]["deptMetrics"]["office"]["facts"]["2026-11"]["e_off"]["2"]["m_wh"],
+            15,
+        )
+        cookie_b, _ = self.login("usr_tm_hub", "6102")
+        st_b, data_b, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.office.facts.2026-11.e_off.3.m_wh",
+                    "expected_v": 0,
+                    "value": 4,
+                }
+            },
+            cookie=cookie_b,
+        )
+        self.assertTrue(st_b.startswith("200"), data_b)
+        facts = self.store["payload"]["deptMetrics"]["office"]["facts"]["2026-11"]["e_off"]
+        self.assertEqual(facts["2"]["m_wh"], 15)
+        self.assertEqual(facts["3"]["m_wh"], 4)
+        cookie_re, _ = self.login("usr_wh", "2222")
+        st_get, data_get, *_ = call("GET", "/api/state", cookie=cookie_re)
+        self.assertTrue(st_get.startswith("200"), st_get)
+        got = (
+            (((data_get.get("payload") or {}).get("deptMetrics") or {}).get("office") or {})
+            .get("facts") or {}
+        ).get("2026-11", {}).get("e_off", {})
+        self.assertEqual((got.get("2") or {}).get("m_wh"), 15)
+        self.assertEqual((got.get("3") or {}).get("m_wh"), 4)
+        st_setup, setup_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.office.workAccess.2026-11.e_off",
+                    "expected_v": 0,
+                    "value": ["m_wh"],
+                }
+            },
+            cookie=cookie_re,
+        )
+        self.assertTrue(st_setup.startswith("403"), setup_data)
+        st_ts, ts_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "workspaces.office.timesheet.2026-10.e_off.1",
+                    "expected_v": 0,
+                    "value": {"status": "В"},
+                }
+            },
+            cookie=cookie_re,
+        )
+        self.assertTrue(st_ts.startswith("403"), ts_data)
+
+    def test_office_input_cannot_write_warehouse_inventory_comments(self):
+        self.store["payload"]["users"].append(
+            {
+                "user_id": "usr_off_input",
+                "display_name": "Офис ввод",
+                "pin": "6112",
+                "role": "user",
+                "legacy_role": "staff",
+                "is_active": True,
+                "departments": ["office"],
+                "permissions": {"metricsInput": "edit", "timesheet": "edit"},
+            }
+        )
+        self.store["payload"]["deptMetrics"].setdefault("warehouse", {})["inventoryComments"] = {
+            "2026-11": {"7": {"text": "keep-wh"}}
+        }
+        cookie_wh, _ = self.login("usr_wh", "2222")
+        st_wh, wh_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.warehouse.inventoryComments.2026-11.8",
+                    "expected_v": 0,
+                    "value": {"text": "wh-ok"},
+                }
+            },
+            cookie=cookie_wh,
+        )
+        self.assertTrue(st_wh.startswith("200"), wh_data)
+        cookie_off, _ = self.login("usr_off_input", "6112")
+        st_off, off_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.warehouse.inventoryComments.2026-11.7",
+                    "expected_v": 0,
+                    "value": {"text": "off-hack"},
+                }
+            },
+            cookie=cookie_off,
+        )
+        self.assertTrue(st_off.startswith("403"), off_data)
+        kept = self.store["payload"]["deptMetrics"]["warehouse"]["inventoryComments"]["2026-11"]["7"]
+        self.assertEqual(kept.get("text"), "keep-wh")
+        st_fact, fact_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.warehouse.facts.2026-11.e_wh.2.m_wh",
+                    "expected_v": 0,
+                    "value": 5,
+                }
+            },
+            cookie=cookie_off,
+        )
+        self.assertTrue(st_fact.startswith("200"), fact_data)
+
+    def test_warehouse_setup_does_not_expand_catalog_or_foreign_work_access(self):
+        user = {
+            "user_id": "usr_wh_setup_scope",
+            "display_name": "Склад настройка",
+            "pin": "6110",
+            "role": "user",
+            "legacy_role": "staff",
+            "is_active": True,
+            "departments": ["warehouse"],
+            "permissions": {"metricsSetup": "edit", "metricsInput": "edit"},
+        }
+        self.store["payload"]["users"].append(user)
+        codes = wt_api.user_metric_catalog_dept_codes(user)
+        self.assertEqual(codes & {"office", "warehouse", "drivers"}, {"warehouse"})
+        self.assertFalse(
+            wt_api._user_can_touch_metric_item({"id": "m_off", "department_id": "office"}, codes)
+        )
+        self.assertTrue(
+            wt_api._user_can_touch_metric_item({"id": "m_wh", "department_id": "warehouse"}, codes)
+        )
+        cookie, _ = self.login("usr_wh_setup_scope", "6110")
+        st, data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.office.workAccess.2026-11.e_off",
+                    "expected_v": 0,
+                    "value": ["m_wh"],
+                }
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("403"), data)
+
+    def test_warehouse_metrics_view_sees_tables_without_write(self):
+        self.store["payload"]["users"].append(
+            {
+                "user_id": "usr_wh_view",
+                "display_name": "Склад просмотр",
+                "pin": "6111",
+                "role": "user",
+                "legacy_role": "staff",
+                "is_active": True,
+                "departments": ["warehouse"],
+                "permissions": {"metricsInput": "view", "timesheet": "edit"},
+            }
+        )
+        cookie, _ = self.login("usr_wh_view", "6111")
+        st, data, *_ = call("GET", "/api/state", cookie=cookie)
+        self.assertTrue(st.startswith("200"), st)
+        payload = data.get("payload") or {}
+        self.assertIn("office", payload.get("deptMetrics") or {})
+        self.assertIn("drivers", payload.get("deptMetrics") or {})
+        st_op, op_data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "op": {
+                    "path": "deptMetrics.warehouse.facts.2026-11.e_wh.2.m_wh",
+                    "expected_v": 0,
+                    "value": 1,
+                }
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st_op.startswith("403"), op_data)
+
     def test_shop_user_does_not_get_territory_metrics(self):
         user = next(u for u in self.store["payload"]["users"] if u["user_id"] == "usr_001")
         login_codes = wt_api.user_login_codes(user)
@@ -17847,6 +18073,9 @@ class WtTerritoryMetricsAccessTests(unittest.TestCase):
         self.assertIn("Метрики территории", src)
         self.assertIn('c === "territory" || c === "territoryMetrics"', src)
         self.assertIn('codes.indexOf("territoryMetrics") !== -1', src)
+        self.assertIn("function userMetricInputDeptCodes(", src)
+        self.assertIn("function userOnTerritoryMetricsSide(", src)
+        self.assertIn("canEnterShopMetricFacts()", src)
         save_at = src.find("function saveAccessUser(")
         save_fn = src[save_at:src.find("function renderSummaryUsers(", save_at)]
         self.assertIn("derivedTerritoryMetrics", save_fn)

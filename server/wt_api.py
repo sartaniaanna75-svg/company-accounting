@@ -1091,6 +1091,10 @@ METRIC_INPUT_KEYS = frozenset(
     }
 ) | METRIC_CATEGORY_STORE_KEYS
 METRIC_SETUP_KEYS = frozenset({"workAccess", "extraAccess"})
+# Инвентаризация и ответственный за пересчёт остаются в охвате членства, не в общем заполнении.
+METRIC_MEMBERSHIP_INPUT_KEYS = frozenset(
+    {"recountResponsible", "inventoryResults", "inventoryComments"}
+)
 # Служебные/админские ключи shopMetrics — staff не должен их менять через PUT.
 METRIC_ADMIN_META_KEYS = frozenset({"store_id", "storeMeta", "substitutionPayDefaults"})
 # Денежные поля KPI в shopPayroll — только системный администратор.
@@ -1255,9 +1259,20 @@ def _apply_metric_root(current: Any, incoming: Any, user: dict, dept_code: str, 
     allowed = {emp_id for emp_id, code in emp_dept.items() if code == dept_code}
     if _can_edit_metric_input(user):
         for key in METRIC_INPUT_KEYS:
-            if key in incoming:
-                base[key] = _overlay_open(base.get(key), incoming.get(key), False)
-    if _can_edit_metric_setup(user):
+            if key not in incoming:
+                continue
+            if (
+                key in METRIC_MEMBERSHIP_INPUT_KEYS
+                and dept_code != "shop"
+                and dept_code not in user_territory_metric_dept_codes(user)
+            ):
+                continue
+            base[key] = _overlay_open(base.get(key), incoming.get(key), False)
+    # Заполнение чужого отдела Территории не даёт metricsSetup: workAccess только в своём охвате.
+    allow_setup = _can_edit_metric_setup(user)
+    if allow_setup and dept_code != "shop" and dept_code not in user_territory_metric_dept_codes(user):
+        allow_setup = False
+    if allow_setup:
         if "workAccess" in incoming:
             base["workAccess"] = _merge_access_map(base.get("workAccess"), incoming.get("workAccess"), allowed, True)
         if "extraAccess" in incoming:
@@ -2268,9 +2283,11 @@ def _merge_salary_for_user(current: Any, incoming: Any, user: dict) -> Any:
 
 def _can_write_dept_map(user: dict, key: str, dept: str) -> bool:
     if key == "deptMetrics":
-        if dept not in user_territory_metric_dept_codes(user):
-            return False
-        return _can_edit_metric_input(user) or _can_edit_metric_setup(user)
+        if dept in user_territory_metric_dept_codes(user) and (
+            _can_edit_metric_input(user) or _can_edit_metric_setup(user)
+        ):
+            return True
+        return dept in user_territory_metric_input_dept_codes(user) and _can_edit_metric_input(user)
     codes = user_dept_codes(user)
     if dept not in codes:
         return False
@@ -5337,9 +5354,14 @@ def ops_path_allowed(user: dict | None, path: str, payload: dict | None = None) 
             return False
         return _ops_metric_access_emp_allowed(payload, "shop", branch, parts[2:])
     if top == "deptMetrics":
-        if len(parts) < 3 or parts[1] not in user_territory_metric_dept_codes(user):
+        if len(parts) < 3:
             return False
         branch = parts[2]
+        if branch in METRIC_SETUP_KEYS or branch in METRIC_MEMBERSHIP_INPUT_KEYS:
+            if parts[1] not in user_territory_metric_dept_codes(user):
+                return False
+        elif parts[1] not in user_territory_metric_input_dept_codes(user):
+            return False
         if not _ops_metric_branch_allowed(user, branch):
             return False
         return _ops_metric_access_emp_allowed(payload, parts[1], branch, parts[3:])
@@ -9018,10 +9040,29 @@ def user_territory_metric_dept_codes(user: dict | None) -> set[str]:
     """Метрики и справочник территории: членство office|warehouse|drivers или код входа territoryMetrics.
 
     Не расширяет общий user_dept_codes — табели, карточки и ревизии остаются по членству.
+    Настройка справочника остаётся на этом охвате, без расширения правом заполнения.
     """
     codes = user_dept_codes(user)
     out = set(codes & TERRITORY_CODES)
     if "territoryMetrics" in codes:
+        out.update(TERRITORY_CODES)
+    return out
+
+
+def user_on_territory_metrics_side(user: dict | None) -> bool:
+    """Сторона Территории: членство office|warehouse|drivers или код territoryMetrics. Магазин не входит."""
+    codes = user_dept_codes(user)
+    return bool(codes & TERRITORY_CODES) or "territoryMetrics" in codes
+
+
+def user_territory_metric_input_dept_codes(user: dict | None) -> set[str]:
+    """Просмотр/заполнение метрик Территории.
+
+    metricsInput на стороне Территории открывает все таблицы office|warehouse|drivers.
+    Не расширяет user_dept_codes и не расширяет справочник metricsSetup.
+    """
+    out = set(user_territory_metric_dept_codes(user))
+    if user_on_territory_metrics_side(user) and user_has_perm(user, "metricsInput", "view"):
         out.update(TERRITORY_CODES)
     return out
 
@@ -9278,8 +9319,12 @@ def filter_state_payload(payload: dict, user: dict) -> dict:
                     kept_code = str(kept.get("code") or "")
                     if kept_code:
                         present.add(kept_code)
-        # Код territoryMetrics без членства: сотрудники и только статусы дней для метрик.
-        if "territoryMetrics" in codes:
+        # Хаб territoryMetrics или metricsInput на стороне Территории:
+        # карточки и только статусы дней чужих отделов. Свой табель членства не обедняем.
+        need_metrics_view = "territoryMetrics" in codes or (
+            user_on_territory_metrics_side(user) and user_has_perm(user, "metricsInput", "view")
+        )
+        if need_metrics_view:
             for item in workspaces:
                 if not isinstance(item, dict):
                     continue
@@ -9323,7 +9368,7 @@ def filter_state_payload(payload: dict, user: dict) -> dict:
             out["shopSalesPlan"] = drop_closed_fields(payload.get("shopSalesPlan"), True, allow_finance)
 
     territory = codes & TERRITORY_CODES
-    territory_metrics = user_territory_metric_dept_codes(user)
+    territory_metrics = user_territory_metric_input_dept_codes(user)
     if territory_metrics and can_metrics:
         branch = pick_dept_branch(payload.get("deptMetrics"), territory_metrics, allow_salary, allow_finance)
         if branch:
