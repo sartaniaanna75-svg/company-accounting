@@ -5156,6 +5156,9 @@
         <button type="button" class="nav-btn" data-for="summary" data-section="salary" onclick="showSection('salary', this)">
             💰 Зарплата
         </button>
+        <button type="button" class="nav-btn" data-for="summary" data-section="dept1c" onclick="showSection('dept1c', this)">
+            Подразделения 1С
+        </button>
         <button type="button" class="nav-btn" data-for="summary" data-section="salary-vacation-plan" onclick="showSection('salary-vacation-plan', this)">
             График выплаты отпускных
         </button>
@@ -5615,9 +5618,10 @@
                             </div>
                             <div class="form-group">
                                 <label for="salarySortMode">Сортировка</label>
-                                <select id="salarySortMode" onchange="changeSummarySortMode(this.value)">
+                                <select id="salarySortMode" onchange="changeSalarySortMode(this.value)">
                                     <option value="dept">По подразделениям</option>
                                     <option value="name">По ФИО</option>
+                                    <option value="dept1c">По подразделениям 1С</option>
                                 </select>
                             </div>
                             <button type="button" class="btn btn-success" id="exportSalaryBtn" onclick="exportSalary()">
@@ -5654,6 +5658,23 @@
                             <tbody id="salaryVacBody"></tbody>
                         </table>
                     </div>
+                </div>
+            </section>
+
+            <section id="dept1c" class="section">
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <div class="card-title">Подразделения 1С</div>
+                            <div class="note">Аналитика финансового учёта. Назначения не меняют карточки сотрудников, рабочие отделы, табели и расчёт зарплаты.</div>
+                        </div>
+                    </div>
+                    <div class="metrics-tabs" id="dept1cTabs" style="margin:0 0 12px;">
+                        <button type="button" class="metrics-tab active" data-dept1c-tab="catalog" onclick="setDept1cTab('catalog')">Справочник</button>
+                        <button type="button" class="metrics-tab" data-dept1c-tab="assign" onclick="setDept1cTab('assign')">Распределение сотрудников</button>
+                    </div>
+                    <div id="dept1cCatalogPane"></div>
+                    <div id="dept1cAssignPane" style="display:none"></div>
                 </div>
             </section>
 
@@ -6949,6 +6970,8 @@ let summaryStaffSearch = "";
 /** Вкладки справочника: active | archive | all. Только UI-фильтр, не хранилище. */
 let summaryStaffListMode = "active";
 let salaryUi = { inner: "sheet", vacYear: "", vacMonth: "", vacDept: "", vacEmployee: "", vacStatus: "", planYear: "", planView: "year", planMonth: "", planObject: "", planDept: "", planSearch: "", planNoDate: false, planPayFilter: "", objectFilter: "", deptFilter: "", collapsed: {}, planCollapsed: {} };
+let salarySortMode = "dept";
+let dept1cUi = { tab: "catalog", objectFilter: "", draft: {}, draftMonth: "" };
 let currentSummaryRole = null;
 let currentDeptRole = null;
 let currentUserId = "";
@@ -9636,6 +9659,7 @@ function applyServerState(state) {
     }
     // Нормализация справочника до baseline: иначе ensure после загрузки даёт ложный diff positionCatalog.items.
     try { ensurePositionCatalog(appData); } catch (errEns) {}
+    try { ensureDept1cData(appData); } catch (errDept1c) {}
     const tClone = wtSaveNow();
     try {
         wtLastLoadedPayload = JSON.parse(JSON.stringify(appData));
@@ -10722,6 +10746,16 @@ function canSalary1c() {
     return userHasPerm("salary1c", "edit");
 }
 
+function canViewDept1c() {
+    if (isAppAdmin()) return true;
+    return userHasPerm("salary1c", "view");
+}
+
+function canEditDept1c() {
+    if (isAppAdmin()) return true;
+    return userHasPerm("salary1c", "edit");
+}
+
 function canVacationPlan() {
     if (isAppAdmin()) return true;
     if (currentSummaryRole === "admin") return true;
@@ -10908,10 +10942,10 @@ function syncSummarySortControls() {
         const el = document.getElementById(id);
         if (el) el.value = summaryDeptFilter;
     });
-    ["summarySortMode", "salarySortMode"].forEach(function (id) {
-        const el = document.getElementById(id);
-        if (el) el.value = summarySortMode;
-    });
+    const summarySortEl = document.getElementById("summarySortMode");
+    if (summarySortEl) summarySortEl.value = summarySortMode;
+    const salarySortEl = document.getElementById("salarySortMode");
+    if (salarySortEl) salarySortEl.value = salarySortMode;
     const search = document.getElementById("staffEmployeeSearch");
     if (search && document.activeElement !== search) search.value = summaryStaffSearch || "";
     syncSummaryStaffWorkGroupOptions();
@@ -11164,7 +11198,9 @@ function createDefaultData() {
         workspaces: DEPT_DEFAULTS.map(function (d) {
             return createWorkspace(d.name, "", "dept", d.code);
         }).concat([createWorkspace(SUMMARY_DEFAULT.name, "", "summary", SUMMARY_DEFAULT.code)]),
-        positionCatalog: { items: [], suppressed: [] }
+        positionCatalog: { items: [], suppressed: [] },
+        dept1cCatalog: { items: [] },
+        dept1cAssignments: {}
     };
 }
 
@@ -11928,6 +11964,7 @@ function migrateAppData(data) {
     try { ensureFleetVehicles(data); } catch (fvErr) { console.error(fvErr); }
     try { ensureOrgStructure(data); } catch (orgErr) { console.error(orgErr); }
     try { ensurePositionCatalog(data); } catch (posErr) { console.error(posErr); }
+    try { ensureDept1cData(data); } catch (dept1cErr) { console.error(dept1cErr); }
     if (!data.deptMetrics || typeof data.deptMetrics !== "object") data.deptMetrics = {};
     Object.keys(data.deptMetrics).forEach(function (code) {
         const root = data.deptMetrics[code];
@@ -12469,6 +12506,10 @@ function buildStaffPutPayload() {
         if (financeSlice) out.financeRec = financeSlice;
     }
     if (userHasPerm("orgStructure", "edit") && appData.orgStructure) out.orgStructure = appData.orgStructure;
+    if (canEditDept1c()) {
+        if (appData.dept1cCatalog) out.dept1cCatalog = appData.dept1cCatalog;
+        if (appData.dept1cAssignments) out.dept1cAssignments = appData.dept1cAssignments;
+    }
     if (userHasPerm("customerReturns", "edit") && appData.customerReturns) out.customerReturns = appData.customerReturns;
     if ((userHasPerm("orderStrikesEdit", "edit") || userHasPerm("orderStrikesStock", "edit")) && appData.orderStrikes) {
         out.orderStrikes = appData.orderStrikes;
@@ -13352,6 +13393,8 @@ const WT_DOMAIN_TRACKED_TOPS = {
     users: 1,
     navLayouts: 1,
     positionCatalog: 1,
+    dept1cCatalog: 1,
+    dept1cAssignments: 1,
     vacationPlans: 1,
     fleetVehicles: 1,
     repSales: 1,
@@ -20031,6 +20074,7 @@ function allowedSections() {
             const payList = [];
             if (userHasPerm("salary", "view")) payList.push("salary");
             if (canVacationPlan()) payList.push("salary-vacation-plan");
+            if (canViewDept1c()) payList.push("dept1c");
             return payList;
         }
         const list = [];
@@ -20038,6 +20082,7 @@ function allowedSections() {
         if (userHasPerm("salary", "view")) {
             list.push("salary", "repSalary", "shopSalary", "officeSalary", "warehouseSalary", "driversSalary");
         }
+        if (canViewDept1c()) list.push("dept1c");
         if (canVacationPlan()) list.push("salary-vacation-plan");
         if (userHasPerm("discipline", "view")) list.push("discipline");
         if (userHasPerm("timesheet", "view") || userHasPerm("salary", "view")) list.push("analysis");
@@ -20110,6 +20155,7 @@ function sectionTitle(id) {
             return (v && v.title) || "План продаж";
         })(),
         salary: "Зарплата",
+        dept1c: "Подразделения 1С",
         "salary-vacation-plan": "График выплаты отпускных",
         repSalary: "Зарплата ТП",
         shopSalary: "Зарплата Володарского",
@@ -20290,6 +20336,7 @@ function showSection(id, button) {
     if (id === "revision") runSection(renderShopRevision);
     if (id === "salesPlan") runSection(renderShopSalesPlan);
     if (id === "salary") runSection(renderSalary);
+    if (id === "dept1c") runSection(renderDept1c);
     if (id === "salary-vacation-plan") runSection(renderSalaryVacationPlan);
     if (id === "repSalary") runSection(renderRepSalary);
     if (id === "shopSalary") runSection(function () { renderPayrollView(PAYROLL_VIEWS.shop); });
@@ -20349,6 +20396,7 @@ function refreshAll() {
     run(renderTimesheet);
     if (isSummary()) {
         run(renderSalary);
+        if (currentSection === "dept1c") run(renderDept1c);
         run(renderRepSalary);
         run(renderShopSalary);
         if (typeof PAYROLL_VIEWS !== "undefined") {
@@ -34912,6 +34960,419 @@ function salaryWorkspaceMatches(w) {
     return true;
 }
 
+function ensureDept1cData(data) {
+    const root = data || appData;
+    if (!root || typeof root !== "object") return { items: [] };
+    if (!root.dept1cCatalog || typeof root.dept1cCatalog !== "object") {
+        root.dept1cCatalog = { items: [] };
+    }
+    if (!Array.isArray(root.dept1cCatalog.items)) root.dept1cCatalog.items = [];
+    if (!root.dept1cAssignments || typeof root.dept1cAssignments !== "object") {
+        root.dept1cAssignments = {};
+    }
+    root.dept1cCatalog.items.forEach(function (it, idx) {
+        if (!it || typeof it !== "object") return;
+        if (!it.id) it.id = "d1c_" + String(idx + 1);
+        if (it.name == null) it.name = "";
+        if (it.sort == null || !isFinite(Number(it.sort))) it.sort = idx;
+        if (it.active == null) it.active = true;
+    });
+    return root.dept1cCatalog;
+}
+
+function dept1cCatalogItems(includeInactive) {
+    ensureDept1cData(appData);
+    const items = ((appData && appData.dept1cCatalog && appData.dept1cCatalog.items) || []).filter(function (it) {
+        return it && it.id && (includeInactive || it.active !== false);
+    });
+    items.sort(function (a, b) {
+        const sa = Number(a.sort) || 0;
+        const sb = Number(b.sort) || 0;
+        if (sa !== sb) return sa - sb;
+        return String(a.name || "").localeCompare(String(b.name || ""), "ru");
+    });
+    return items;
+}
+
+function dept1cCatalogById(id) {
+    const want = String(id || "");
+    if (!want) return null;
+    return dept1cCatalogItems(true).find(function (it) { return String(it.id) === want; }) || null;
+}
+
+function dept1cMonthMap(month) {
+    ensureDept1cData(appData);
+    const key = String(month || selectedMonth || "");
+    const map = appData.dept1cAssignments[key];
+    return map && typeof map === "object" ? map : null;
+}
+
+function dept1cEffectiveAssignment(employeeId, month) {
+    ensureDept1cData(appData);
+    const empId = String(employeeId || "");
+    if (!empId) return "";
+    const months = Object.keys(appData.dept1cAssignments || {}).filter(function (m) {
+        return /^\d{4}-\d{2}$/.test(m);
+    }).sort();
+    const target = String(month || selectedMonth || "");
+    let value = "";
+    let found = false;
+    months.forEach(function (m) {
+        if (m > target) return;
+        const map = appData.dept1cAssignments[m];
+        if (!map || typeof map !== "object") return;
+        if (!Object.prototype.hasOwnProperty.call(map, empId)) return;
+        found = true;
+        value = map[empId] == null ? "" : String(map[empId]);
+    });
+    return found ? value : "";
+}
+
+function dept1cDraftAssignment(employeeId) {
+    const empId = String(employeeId || "");
+    if (dept1cUi.draftMonth === selectedMonth && Object.prototype.hasOwnProperty.call(dept1cUi.draft || {}, empId)) {
+        return dept1cUi.draft[empId] == null ? "" : String(dept1cUi.draft[empId]);
+    }
+    return dept1cEffectiveAssignment(empId, selectedMonth);
+}
+
+function dept1cPayrollPeople() {
+    const list = [];
+    const seen = {};
+    orderedDeptWorkspaces().forEach(function (w) {
+        if (!w || !w.code) return;
+        function add(e) {
+            if (!e || !e.id || e.id === SHOP_SELF_CHECKOUT_ID || seen[e.id]) return;
+            if (!includeInMonthPayroll(e)) return;
+            if (isSalesRep(e) && w.code !== "drivers") return;
+            seen[e.id] = true;
+            list.push(e);
+        }
+        assignedIds(w).forEach(function (id) { add(findEmployeeIn(w, id)); });
+        (w.employees || []).forEach(add);
+    });
+    list.sort(compareEmployeesByStatusThenName);
+    return list;
+}
+
+function dept1cPersonMatchesFilter(employee) {
+    const filter = dept1cUi.objectFilter || "";
+    if (!filter) return true;
+    const home = employeeHome(employee && employee.id);
+    const code = home && home.code;
+    if (filter === "shop") return code === "shop";
+    if (filter === "territory") return isTerritoryCode(code);
+    return true;
+}
+
+function dept1cAbsorbBaseline() {
+    if (!wtLastLoadedPayload || !appData) return;
+    try { wtLastLoadedPayload.dept1cCatalog = wtCloneJson(appData.dept1cCatalog); } catch (err) {}
+    try { wtLastLoadedPayload.dept1cAssignments = wtCloneJson(appData.dept1cAssignments); } catch (err2) {}
+    try {
+        Object.keys(wtSoftDirtyPaths || {}).forEach(function (p) {
+            if (p === "dept1cCatalog" || p.indexOf("dept1cCatalog.") === 0
+                || p === "dept1cAssignments" || p.indexOf("dept1cAssignments.") === 0) {
+                delete wtSoftDirtyPaths[p];
+            }
+        });
+    } catch (err3) {}
+}
+
+function wtSaveDept1cOps(ops) {
+    ops = (ops || []).filter(function (op) { return op && op.path; });
+    if (!ops.length) return Promise.resolve(true);
+    if (!canEditDept1c()) {
+        toast("Недостаточно прав для изменения подразделений 1С.", "error");
+        return Promise.resolve(false);
+    }
+    if (!wtServerMode) {
+        return Promise.resolve(saveApp()).then(function (ok) { return !!ok; });
+    }
+    return wtDomainWriterSave({
+        ops: ops.map(function (op) {
+            return {
+                path: op.path,
+                value: op.value,
+                expected_v: wtRecordVersion(op.path)
+            };
+        }),
+        atomic: true,
+        forbidForcePut: true
+    }).then(function (ok) {
+        if (ok) dept1cAbsorbBaseline();
+        return !!ok;
+    });
+}
+
+function setDept1cTab(tab) {
+    dept1cUi.tab = tab === "assign" ? "assign" : "catalog";
+    renderDept1c();
+}
+
+function setDept1cObjectFilter(value) {
+    dept1cUi.objectFilter = value || "";
+    renderDept1c();
+}
+
+function renderDept1c() {
+    if (!canViewDept1c()) return;
+    ensureDept1cData(appData);
+    const catalogPane = document.getElementById("dept1cCatalogPane");
+    const assignPane = document.getElementById("dept1cAssignPane");
+    const tabs = document.getElementById("dept1cTabs");
+    if (tabs) {
+        tabs.querySelectorAll("[data-dept1c-tab]").forEach(function (btn) {
+            btn.classList.toggle("active", btn.getAttribute("data-dept1c-tab") === dept1cUi.tab);
+        });
+    }
+    if (catalogPane) catalogPane.style.display = dept1cUi.tab === "catalog" ? "" : "none";
+    if (assignPane) assignPane.style.display = dept1cUi.tab === "assign" ? "" : "none";
+    if (dept1cUi.tab === "assign") renderDept1cAssign();
+    else renderDept1cCatalog();
+}
+
+function renderDept1cCatalog() {
+    const pane = document.getElementById("dept1cCatalogPane");
+    if (!pane) return;
+    const canEdit = canEditDept1c();
+    const items = dept1cCatalogItems(true);
+    let html = "";
+    if (canEdit) {
+        html += '<div class="toolbar" style="margin:0 0 10px;align-items:end;gap:8px;flex-wrap:wrap">'
+            + '<div class="form-group"><label for="dept1cNewName">Новое подразделение 1С</label>'
+            + '<input id="dept1cNewName" maxlength="80" placeholder="Наименование"></div>'
+            + '<button type="button" class="btn btn-primary" onclick="addDept1cCatalogItem()">Создать</button>'
+            + "</div>";
+    } else {
+        html += '<div class="note" style="margin:0 0 10px">Просмотр справочника. Изменения доступны при праве редактирования «Служебные суммы 1С».</div>';
+    }
+    html += '<div class="table-wrapper"><table class="salary-table"><thead><tr>'
+        + "<th>Порядок</th><th>Наименование</th><th>Состояние</th><th></th>"
+        + "</tr></thead><tbody>";
+    if (!items.length) {
+        html += '<tr><td colspan="4"><div class="empty-row">Справочник пуст. Создайте подразделения 1С.</div></td></tr>';
+    }
+    items.forEach(function (it, idx) {
+        const id = escapeAttribute(it.id);
+        html += "<tr>"
+            + "<td>" + (idx + 1) + "</td>"
+            + "<td>";
+        if (canEdit) {
+            html += '<input maxlength="80" value="' + escapeAttribute(it.name || "") + '" onchange="renameDept1cCatalogItem(\'' + id + "', this.value)\">";
+        } else {
+            html += escapeHtml(it.name || "");
+        }
+        html += "</td><td>" + (it.active === false ? "Отключено" : "Активно") + "</td><td>";
+        if (canEdit) {
+            html += '<button type="button" class="btn btn-secondary btn-small" onclick="moveDept1cCatalogItem(\'' + id + "', -1)\">↑</button> "
+                + '<button type="button" class="btn btn-secondary btn-small" onclick="moveDept1cCatalogItem(\'' + id + "', 1)\">↓</button> "
+                + '<button type="button" class="btn btn-secondary btn-small" onclick="toggleDept1cCatalogItem(\'' + id + "')\">"
+                + (it.active === false ? "Включить" : "Отключить") + "</button>";
+        }
+        html += "</td></tr>";
+    });
+    html += "</tbody></table></div>";
+    pane.innerHTML = html;
+}
+
+function addDept1cCatalogItem() {
+    if (!canEditDept1c()) return;
+    const input = document.getElementById("dept1cNewName");
+    const name = String((input && input.value) || "").replace(/\s+/g, " ").trim();
+    if (!name) { toast("Введите наименование подразделения 1С.", "error"); return; }
+    ensureDept1cData(appData);
+    const items = appData.dept1cCatalog.items;
+    const dup = items.some(function (it) {
+        return it && String(it.name || "").replace(/\s+/g, " ").trim().toLowerCase() === name.toLowerCase() && it.active !== false;
+    });
+    if (dup) { toast("Такое подразделение 1С уже есть.", "error"); return; }
+    const ids = items.map(function (it) { return it && it.id; });
+    const item = { id: nextPrefixedId("d1c", ids), name: name, sort: items.length, active: true };
+    items.push(item);
+    wtSaveDept1cOps([{ path: "dept1cCatalog.items", value: items }]).then(function (ok) {
+        if (!ok) return;
+        if (input) input.value = "";
+        renderDept1c();
+    });
+}
+
+function renameDept1cCatalogItem(id, name) {
+    if (!canEditDept1c()) return;
+    const item = dept1cCatalogById(id);
+    if (!item) return;
+    const next = String(name || "").replace(/\s+/g, " ").trim();
+    if (!next) { toast("Наименование не может быть пустым.", "error"); renderDept1c(); return; }
+    item.name = next;
+    wtSaveDept1cOps([{ path: "dept1cCatalog.items", value: appData.dept1cCatalog.items }]).then(function () {
+        renderDept1c();
+    });
+}
+
+function moveDept1cCatalogItem(id, delta) {
+    if (!canEditDept1c()) return;
+    const items = dept1cCatalogItems(true);
+    const idx = items.findIndex(function (it) { return String(it.id) === String(id); });
+    const swap = idx + Number(delta || 0);
+    if (idx < 0 || swap < 0 || swap >= items.length) return;
+    const tmp = items[idx];
+    items[idx] = items[swap];
+    items[swap] = tmp;
+    items.forEach(function (it, i) { it.sort = i; });
+    appData.dept1cCatalog.items = items;
+    wtSaveDept1cOps([{ path: "dept1cCatalog.items", value: items }]).then(function () {
+        renderDept1c();
+    });
+}
+
+function toggleDept1cCatalogItem(id) {
+    if (!canEditDept1c()) return;
+    const item = dept1cCatalogById(id);
+    if (!item) return;
+    item.active = item.active === false;
+    wtSaveDept1cOps([{ path: "dept1cCatalog.items", value: appData.dept1cCatalog.items }]).then(function () {
+        renderDept1c();
+    });
+}
+
+function dept1cAssignColumns(people) {
+    const active = dept1cCatalogItems(false);
+    const extra = [];
+    const seen = {};
+    active.forEach(function (it) { seen[it.id] = true; });
+    (people || []).forEach(function (e) {
+        const assigned = dept1cDraftAssignment(e.id);
+        if (!assigned || seen[assigned]) return;
+        const item = dept1cCatalogById(assigned);
+        extra.push(item || { id: assigned, name: assigned, active: false, sort: 9999 });
+        seen[assigned] = true;
+    });
+    extra.sort(function (a, b) { return (Number(a.sort) || 0) - (Number(b.sort) || 0); });
+    return active.concat(extra);
+}
+
+function renderDept1cAssign() {
+    const pane = document.getElementById("dept1cAssignPane");
+    if (!pane) return;
+    if (dept1cUi.draftMonth && dept1cUi.draftMonth !== selectedMonth) {
+        dept1cUi.draft = {};
+        dept1cUi.draftMonth = selectedMonth;
+    }
+    const canEdit = canEditDept1c();
+    const people = dept1cPayrollPeople().filter(dept1cPersonMatchesFilter);
+    const cols = dept1cAssignColumns(people);
+    const counts = {};
+    let noneCount = 0;
+    cols.forEach(function (it) { counts[it.id] = 0; });
+    people.forEach(function (e) {
+        const assigned = dept1cDraftAssignment(e.id);
+        if (assigned && counts[assigned] != null) counts[assigned] += 1;
+        else if (assigned && !counts[assigned]) counts[assigned] = 1;
+        else noneCount += 1;
+    });
+    let html = '<div class="toolbar" style="margin:0 0 10px;align-items:end;gap:8px;flex-wrap:wrap">';
+    html += '<div class="metrics-tabs">';
+    [["", "Все"], ["shop", "Магазин Володарского"], ["territory", "Территория"]].forEach(function (t) {
+        html += '<button type="button" class="metrics-tab' + ((dept1cUi.objectFilter || "") === t[0] ? " active" : "")
+            + '" onclick="setDept1cObjectFilter(\'' + t[0] + "')\">" + escapeHtml(t[1]) + "</button>";
+    });
+    html += "</div>";
+    html += '<div class="note">Месяц: ' + escapeHtml(selectedMonth || "") + ". Назначение действует, пока сотрудник не переведён или не снят.</div>";
+    if (canEdit) {
+        html += '<button type="button" class="btn btn-primary" onclick="saveDept1cAssignments()">Сохранить назначения</button>';
+    }
+    html += "</div>";
+    html += '<div class="note" style="margin:0 0 8px">Без назначения: <strong>' + noneCount + "</strong>";
+    cols.forEach(function (it) {
+        html += " · " + escapeHtml(it.name || it.id) + (it.active === false ? " (откл.)" : "") + ": <strong>" + (counts[it.id] || 0) + "</strong>";
+    });
+    html += "</div>";
+    html += '<div class="table-wrapper"><table class="salary-table"><thead><tr><th>Сотрудник</th><th>Должность</th>';
+    cols.forEach(function (it) {
+        html += "<th>" + escapeHtml(it.name || it.id) + (it.active === false ? " (откл.)" : "") + "</th>";
+    });
+    html += "</tr></thead><tbody>";
+    if (!people.length) {
+        html += '<tr><td colspan="' + (2 + cols.length) + '"><div class="empty-row">Нет сотрудников за выбранный месяц.</div></td></tr>';
+    }
+    people.forEach(function (e) {
+        const assigned = dept1cDraftAssignment(e.id);
+        html += "<tr><td><strong>" + escapeHtml(e.name || "") + "</strong></td><td>" + escapeHtml(e.position || "—") + "</td>";
+        cols.forEach(function (it) {
+            const checked = assigned === String(it.id);
+            const disabled = !canEdit || (it.active === false && !checked);
+            html += '<td style="text-align:center"><input type="checkbox"'
+                + (checked ? " checked" : "")
+                + (disabled ? " disabled" : "")
+                + ' onchange="toggleDept1cAssignment(\'' + escapeAttribute(e.id) + "','" + escapeAttribute(it.id) + "', this.checked)\"></td>";
+        });
+        html += "</tr>";
+    });
+    html += "</tbody></table></div>";
+    pane.innerHTML = html;
+}
+
+function toggleDept1cAssignment(employeeId, deptId, checked) {
+    if (!canEditDept1c()) return;
+    if (!dept1cUi.draftMonth) dept1cUi.draftMonth = selectedMonth;
+    if (dept1cUi.draftMonth !== selectedMonth) {
+        dept1cUi.draft = {};
+        dept1cUi.draftMonth = selectedMonth;
+    }
+    const empId = String(employeeId || "");
+    if (checked) dept1cUi.draft[empId] = String(deptId || "");
+    else if (dept1cDraftAssignment(empId) === String(deptId || "")) dept1cUi.draft[empId] = "";
+    renderDept1cAssign();
+}
+
+function saveDept1cAssignments() {
+    if (!canEditDept1c()) return;
+    ensureDept1cData(appData);
+    const month = String(selectedMonth || "");
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+        toast("Некорректный месяц.", "error");
+        return;
+    }
+    if (!appData.dept1cAssignments[month] || typeof appData.dept1cAssignments[month] !== "object") {
+        appData.dept1cAssignments[month] = {};
+    }
+    const monthMap = appData.dept1cAssignments[month];
+    const ops = [];
+    const people = dept1cPayrollPeople();
+    people.forEach(function (e) {
+        const empId = String(e.id);
+        const next = dept1cDraftAssignment(empId);
+        const inherited = dept1cEffectiveAssignment(empId, month);
+        const explicit = Object.prototype.hasOwnProperty.call(monthMap, empId);
+        if (next === inherited && !explicit) return;
+        if (next === inherited && explicit && String(monthMap[empId] || "") === next) return;
+        monthMap[empId] = next;
+        ops.push({ path: "dept1cAssignments." + month + "." + empId, value: next });
+    });
+    Object.keys(dept1cUi.draft || {}).forEach(function (empId) {
+        if (ops.some(function (op) { return op.path === "dept1cAssignments." + month + "." + empId; })) return;
+        const next = dept1cUi.draft[empId] == null ? "" : String(dept1cUi.draft[empId]);
+        const inherited = dept1cEffectiveAssignment(empId, month);
+        if (next === inherited && !Object.prototype.hasOwnProperty.call(monthMap, empId)) return;
+        monthMap[empId] = next;
+        ops.push({ path: "dept1cAssignments." + month + "." + empId, value: next });
+    });
+    if (!ops.length) {
+        dept1cUi.draft = {};
+        dept1cUi.draftMonth = month;
+        toast("Изменений нет.");
+        renderDept1cAssign();
+        return;
+    }
+    wtSaveDept1cOps(ops).then(function (ok) {
+        if (!ok) return;
+        dept1cUi.draft = {};
+        dept1cUi.draftMonth = month;
+        toast("Назначения сохранены.");
+        renderDept1cAssign();
+    });
+}
+
 function salaryEmployeeGroups() {
     const groups = [];
     orderedDeptWorkspaces().forEach(function (w) {
@@ -34936,13 +35397,94 @@ function salaryEmployeeGroups() {
     return groups;
 }
 
+function salaryPayrollPeopleUnique() {
+    const list = [];
+    const seen = {};
+    salaryEmployeeGroups().forEach(function (g) {
+        (g.employees || []).forEach(function (e) {
+            if (!e || !e.id || seen[e.id]) return;
+            seen[e.id] = true;
+            list.push(e);
+        });
+    });
+    return list;
+}
+
+function salaryEmployeeGroupsByDept1c() {
+    ensureDept1cData(appData);
+    const people = salaryPayrollPeopleUnique();
+    const buckets = {};
+    people.forEach(function (e) {
+        const assigned = dept1cEffectiveAssignment(e.id, selectedMonth);
+        const key = assigned || "";
+        if (!buckets[key]) buckets[key] = [];
+        buckets[key].push(e);
+    });
+    const groups = [];
+    dept1cCatalogItems(true).forEach(function (item) {
+        const list = buckets[item.id] || [];
+        if (!list.length) return;
+        list.sort(compareEmployeesByStatusThenName);
+        groups.push({
+            dept: { code: "1c:" + item.id, name: item.name || item.id },
+            title: item.name || item.id,
+            employees: list
+        });
+        delete buckets[item.id];
+    });
+    Object.keys(buckets).forEach(function (key) {
+        if (!key) return;
+        const list = buckets[key] || [];
+        if (!list.length) return;
+        list.sort(compareEmployeesByStatusThenName);
+        groups.push({
+            dept: { code: "1c:" + key, name: key },
+            title: key,
+            employees: list
+        });
+    });
+    const none = buckets[""] || [];
+    if (none.length) {
+        none.sort(compareEmployeesByStatusThenName);
+        groups.push({
+            dept: { code: "1c:none", name: "Не назначено подразделение 1С" },
+            title: "Не назначено подразделение 1С",
+            employees: none
+        });
+    }
+    return groups;
+}
+
+function salaryActiveGroups() {
+    if (salarySortMode === "dept1c") return salaryEmployeeGroupsByDept1c();
+    return salaryEmployeeGroups();
+}
+
+function salaryGroupTitle(g) {
+    if (g && g.title) return g.title;
+    return officialName(g && g.dept);
+}
+
 function salaryVisibleEmployees() {
     const list = [];
+    if (salarySortMode === "dept1c") {
+        salaryEmployeeGroupsByDept1c().forEach(function (g) {
+            (g.employees || []).forEach(function (e) { list.push(e); });
+        });
+        return list;
+    }
     salaryEmployeeGroups().forEach(function (g) {
         g.employees.forEach(function (e) { list.push(e); });
     });
-    if (summarySortMode === "name") list.sort(compareEmployeesByStatusThenName);
+    if (salarySortMode === "name") list.sort(compareEmployeesByStatusThenName);
     return list;
+}
+
+function changeSalarySortMode(value) {
+    salarySortMode = (value === "name" || value === "dept1c") ? value : "dept";
+    const el = document.getElementById("salarySortMode");
+    if (el) el.value = salarySortMode;
+    renderSalary();
 }
 
 function salaryTotalRowTitle(byName, groups) {
@@ -35939,9 +36481,9 @@ function renderSalary() {
     const scrollLeft = wrap ? wrap.scrollLeft : 0;
     const scrollTop = wrap ? wrap.scrollTop : 0;
     const outsourcingMode = inner === "outsourcing";
-    const groups = outsourcingMode ? null : salaryEmployeeGroups();
+    const groups = outsourcingMode ? null : salaryActiveGroups();
     const outsourcingList = outsourcingMode ? outsourcingEmployees() : null;
-    const byName = summarySortMode === "name";
+    const byName = salarySortMode === "name";
     const colCount = 13 + (show1c ? 2 : 0);
     const head = document.getElementById("salaryHead");
     if (head) {
@@ -36086,14 +36628,14 @@ function renderSalary() {
             const part = diffSalarySums(sums, before);
             html += '<tr class="dept-group-row ' + departmentGroupClass(g.dept) + '"><td colspan="' + colCount + '">'
                 + '<button type="button" class="sal-group-btn" onclick="toggleSalaryDeptGroup(\'' + escapeAttribute(code || "") + "')\">"
-                + (collapsed ? "▸ " : "▾ ") + escapeHtml(officialName(g.dept)) + " · " + g.employees.length + " "
+                + (collapsed ? "▸ " : "▾ ") + escapeHtml(salaryGroupTitle(g)) + " · " + g.employees.length + " "
                 + (g.employees.length === 1 ? "сотрудник" : "сотрудников")
                 + " · начислено " + moneyFlex(part.accruedTotal)
                 + " · к выдаче " + moneyFlex(part.toHand)
                 + "</button></td></tr>";
             if (!collapsed) {
                 html += rows.join("");
-                html += subtotalRow("Итого: " + officialName(g.dept), part);
+                html += subtotalRow("Итого: " + salaryGroupTitle(g), part);
             }
         });
         html += subtotalRow(salaryTotalRowTitle(byName, groups), sums);
@@ -45328,17 +45870,17 @@ function exportSalary() {
             d.issued ? "да" : "нет"
         ]);
     }
-    const groups = salaryEmployeeGroups();
-    if (summarySortMode === "name") {
+    const groups = salarySortMode === "dept1c" ? salaryEmployeeGroupsByDept1c() : salaryEmployeeGroups();
+    if (salarySortMode === "name") {
         salaryVisibleEmployees().forEach(function (employee) {
             const home = employeeHome(employee.id);
             pushEmp(employee, home ? officialName(home) : "");
         });
     } else {
         groups.forEach(function (g) {
-            rows.push([officialName(g.dept)]);
+            rows.push([salaryGroupTitle(g)]);
             g.employees.forEach(function (employee) {
-                pushEmp(employee, officialName(g.dept));
+                pushEmp(employee, salaryGroupTitle(g));
             });
         });
     }

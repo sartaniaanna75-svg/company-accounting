@@ -2210,6 +2210,8 @@ def _can_write_top(user: dict, key: str) -> bool:
         return user_has_perm(user, "customerReturns", "edit")
     if key == "orderStrikes":
         return user_can_edit_order_strikes(user) or user_can_stock_order_strikes(user)
+    if key in ("dept1cCatalog", "dept1cAssignments"):
+        return user_has_perm(user, "salary1c", "edit")
     return False
 
 
@@ -3532,6 +3534,8 @@ def _apply_staff_writes(current: dict, incoming: dict, user: dict) -> dict:
         "orgStructure",
         "customerReturns",
         "orderStrikes",
+        "dept1cCatalog",
+        "dept1cAssignments",
     ):
         if key not in incoming or not _can_write_top(user, key):
             continue
@@ -4895,6 +4899,8 @@ WT_OPS_TRACKED_TOPS = frozenset(
         "fleetVehicles",
         "repSales",
         "shopWriteoffLosses",
+        "dept1cCatalog",
+        "dept1cAssignments",
     }
 )
 
@@ -5449,6 +5455,8 @@ def ops_path_allowed(user: dict | None, path: str, payload: dict | None = None) 
         return user_has_perm(user, "settings", "edit") or can_write_dept_employees(user)
     if top in ("positionCatalog", "fleetVehicles"):
         return user_has_perm(user, "settings", "edit") or can_write_dept_employees(user)
+    if top in ("dept1cCatalog", "dept1cAssignments"):
+        return user_has_perm(user, "salary1c", "edit")
     # users — только admin (ранний return is_app_admin).
     return False
 
@@ -9436,6 +9444,17 @@ def filter_state_payload(payload: dict, user: dict) -> dict:
         out["spuSalesPlanByMonth"] = spu_sales_plan_by_month(payload)
     if user_has_perm(user, "orgStructure", "view") and "orgStructure" in payload:
         out["orgStructure"] = drop_closed_fields(payload.get("orgStructure"), allow_salary, allow_finance)
+    # Подразделения 1С: чтение для salary1c или уже существующего salary.view (группировка ведомости).
+    # Карточки сотрудников этим срезом не расширяем.
+    if user_has_perm(user, "salary1c", "view") or allow_salary:
+        if "dept1cCatalog" in payload:
+            out["dept1cCatalog"] = drop_closed_fields(
+                payload.get("dept1cCatalog"), allow_salary, allow_finance
+            )
+        if "dept1cAssignments" in payload:
+            out["dept1cAssignments"] = drop_closed_fields(
+                payload.get("dept1cAssignments"), allow_salary, allow_finance
+            )
     if user_has_perm(user, "customerReturns", "view") and "customerReturns" in payload:
         out["customerReturns"] = drop_closed_fields(payload.get("customerReturns"), allow_salary, allow_finance)
     if user_can_view_order_strikes(user) and "orderStrikes" in payload:

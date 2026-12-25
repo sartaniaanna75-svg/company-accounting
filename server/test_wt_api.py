@@ -18092,5 +18092,187 @@ class WtTerritoryMetricsAccessTests(unittest.TestCase):
         self.assertIn("function deptTimesheetLockLabel(", src)
 
 
+class WtDept1cTests(unittest.TestCase):
+    """Подразделения 1С: права, GET-срез, OPS и маркеры UI. Без PostgreSQL."""
+
+    def _src(self):
+        return Path(__file__).resolve().parents[1].joinpath("app.html").read_text(encoding="utf-8")
+
+    def setUp(self):
+        self._env_backup = dict(os.environ)
+        os.environ["DATABASE_URL"] = "postgresql://worktime:" + SECRET + "@127.0.0.1:5432/worktime"
+        os.environ["WT_PIN_PEPPER"] = "unit-pepper"
+        os.environ["WT_SCRYPT_N"] = "16"
+        os.environ["WT_OPS_ENABLED"] = "1"
+        os.environ.pop("WT_API_TOKEN", None)
+        os.environ.pop("WT_COOKIE_SECURE", None)
+        wt_api.LOGIN_FAILS.clear()
+        payload = json.loads(json.dumps(SAMPLE_APP))
+        payload["users"].extend(
+            [
+                {
+                    "user_id": "usr_fin_1c",
+                    "display_name": "Финансист",
+                    "pin": "4444",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["summary"],
+                    "permissions": {"salary1c": "edit", "salary": "view"},
+                },
+                {
+                    "user_id": "usr_fin_1c_view",
+                    "display_name": "Финансист просмотр",
+                    "pin": "4445",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["summary"],
+                    "permissions": {"salary1c": "view", "salary": "view"},
+                },
+                {
+                    "user_id": "usr_sal_only",
+                    "display_name": "Зарплата",
+                    "pin": "4446",
+                    "role": "user",
+                    "legacy_role": "staff",
+                    "is_active": True,
+                    "departments": ["summary"],
+                    "permissions": {"salary": "view", "salaryCalc": "edit"},
+                },
+            ]
+        )
+        payload["dept1cCatalog"] = {
+            "items": [{"id": "d1c_001", "name": "Опт", "sort": 0, "active": True}]
+        }
+        payload["dept1cAssignments"] = {"2026-11": {"e_shop": "d1c_001"}}
+        self.store = {
+            "payload": payload,
+            "version": 3,
+            "updated_at": datetime.now(timezone.utc),
+            "updated_by": "",
+            "fail": False,
+            "sessions": {},
+        }
+        self._patch = patch.object(wt_api, "connect", side_effect=lambda: FakeConn(self.store))
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+        wt_api.LOGIN_FAILS.clear()
+
+    def login(self, user_id="user_admin", pin="5555"):
+        status, data, _, cookies = call("POST", "/api/login", {"user_id": user_id, "pin": pin})
+        self.assertTrue(status.startswith("200"), status)
+        return cookie_from(cookies), data
+
+    def test_markers_section_only_in_summary_menu(self):
+        src = self._src()
+        self.assertIn('data-for="summary" data-section="dept1c"', src)
+        self.assertNotIn('data-for="both" data-section="dept1c"', src)
+        admin_fn = src[src.find("if (isAdminEntry()) {"): src.find("if (isSummary()) {", src.find("function allowedSections()"))]
+        self.assertNotIn("dept1c", admin_fn)
+        self.assertIn('if (canViewDept1c()) list.push("dept1c");', src)
+        self.assertIn('option value="dept1c"', src)
+        self.assertIn("Не назначено подразделение 1С", src)
+        self.assertIn("salaryEmployeeGroupsByDept1c()", src)
+        export_fn = src[src.find("function exportSalary("): src.find("function downloadCSV(")]
+        self.assertIn("salaryEmployeeGroupsByDept1c()", export_fn)
+        self.assertIn("salaryGroupTitle(g)", export_fn)
+        self.assertNotIn("dept1cCatalog", src[src.find("function renderSummaryStaff("): src.find("function renderSummaryStaff(") + 2500] if "function renderSummaryStaff(" in src else "")
+
+    def test_employee_cards_have_no_dept1c_fields(self):
+        src = self._src()
+        self.assertNotIn("dept1cAssignments[employee", src)
+        card_fn = src[src.find("function renderFio("): src.find("function renderFio(") + 4000]
+        self.assertNotIn("dept1c", card_fn)
+
+    def test_get_filter_does_not_expand_shop_staff(self):
+        payload = self.store["payload"]
+        staff = wt_api.filter_state_payload(payload, STAFF)
+        self.assertNotIn("dept1cCatalog", staff)
+        self.assertNotIn("dept1cAssignments", staff)
+        shop_emps = []
+        for ws in staff.get("workspaces") or []:
+            shop_emps.extend(ws.get("employees") or [])
+        self.assertTrue(shop_emps)
+        self.assertNotIn("dept1c", json.dumps(shop_emps, ensure_ascii=False))
+
+    def test_get_filter_salary1c_and_salary_view(self):
+        payload = self.store["payload"]
+        fin = {
+            "user_id": "usr_fin_1c",
+            "permissions": {"salary1c": "edit", "salary": "view"},
+            "departments": ["summary"],
+        }
+        sliced = wt_api.filter_state_payload(payload, fin)
+        self.assertEqual(sliced["dept1cCatalog"]["items"][0]["id"], "d1c_001")
+        self.assertEqual(sliced["dept1cAssignments"]["2026-11"]["e_shop"], "d1c_001")
+        salary_only = {
+            "user_id": "usr_sal_only",
+            "permissions": {"salary": "view", "salaryCalc": "edit"},
+            "departments": ["summary"],
+        }
+        sliced_sal = wt_api.filter_state_payload(payload, salary_only)
+        self.assertIn("dept1cAssignments", sliced_sal)
+        self.assertIn("workspaces", sliced_sal)
+
+    def test_ops_write_requires_salary1c_edit(self):
+        cookie_view, _ = self.login("usr_fin_1c_view", "4445")
+        st, data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "idempotency_key": "d1c-view",
+                "op": {"path": "dept1cAssignments.2026-12.e_shop", "expected_v": 0, "value": "d1c_001"},
+            },
+            cookie=cookie_view,
+        )
+        self.assertTrue(st.startswith("403"), st)
+        cookie_sal, _ = self.login("usr_sal_only", "4446")
+        st2, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "idempotency_key": "d1c-sal",
+                "op": {"path": "dept1cCatalog.items", "expected_v": 0, "value": []},
+            },
+            cookie=cookie_sal,
+        )
+        self.assertTrue(st2.startswith("403"), st2)
+        cookie_fin, _ = self.login("usr_fin_1c", "4444")
+        st3, data3, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "idempotency_key": "d1c-fin",
+                "op": {"path": "dept1cAssignments.2026-12.e_shop", "expected_v": 0, "value": "d1c_001"},
+            },
+            cookie=cookie_fin,
+        )
+        self.assertTrue(st3.startswith("200"), (st3, data3))
+        self.assertEqual(self.store["payload"]["dept1cAssignments"]["2026-12"]["e_shop"], "d1c_001")
+        self.assertEqual(self.store["payload"]["dept1cAssignments"]["2026-11"]["e_shop"], "d1c_001")
+        shop_emp = self.store["payload"]["workspaces"][0]["employees"][0]
+        self.assertNotIn("dept1c", shop_emp)
+
+    def test_ops_unassign_keeps_history(self):
+        cookie, _ = self.login("usr_fin_1c", "4444")
+        st, data, *_ = call(
+            "POST",
+            "/api/state/op",
+            {
+                "idempotency_key": "d1c-clear",
+                "op": {"path": "dept1cAssignments.2026-12.e_shop", "expected_v": 0, "value": ""},
+            },
+            cookie=cookie,
+        )
+        self.assertTrue(st.startswith("200"), (st, data))
+        self.assertEqual(self.store["payload"]["dept1cAssignments"]["2026-12"]["e_shop"], "")
+        self.assertEqual(self.store["payload"]["dept1cAssignments"]["2026-11"]["e_shop"], "d1c_001")
+
+
 if __name__ == "__main__":
     unittest.main()
